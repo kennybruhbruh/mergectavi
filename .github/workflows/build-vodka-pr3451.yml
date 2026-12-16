@@ -1,0 +1,43 @@
+name: Build VODKA PR #3451
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Clone PR #3451 branch
+        shell: pwsh
+        run: |
+          git clone --branch dualsense-all https://github.com/a-elkaim/vodka.git src
+
+      - name: Build portable release
+        shell: pwsh
+        working-directory: src
+        run: |
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($dxc) {
+            $env:DXC = $dxc.FullName
+            Write-Host "Using DXC: $env:DXC"
+          }
+          .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Collect binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+          Get-ChildItem -Path src -Recurse -Include "vodka.exe","vodka-launcher.exe","*.zip" |
+            Where-Object { $_.FullName -notmatch "\\target\\debug\\" } |
+            Sort-Object LastWriteTime -Descending |
+            Group-Object Name |
+            ForEach-Object { Copy-Item $_.Group[0].FullName -Destination out -Force }
+          Get-ChildItem out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-0.7.6-dualsense
+          path: out/*
+          if-no-files-found: error
