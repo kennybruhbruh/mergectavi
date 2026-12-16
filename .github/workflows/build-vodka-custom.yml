@@ -1,0 +1,101 @@
+name: Build Custom VODKA (Multi-PR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baza z skuza-oss/vodka (np. v0.7.6, main lub hash commita)"
+        required: true
+        default: "v0.7.6"
+      pr_numbers:
+        description: "Numery PR-ow oddzielone spacja (np. 3451 3502) - puste buduje czysta baze"
+        required: false
+        default: "3451"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Clone VODKA and merge selected PRs
+        shell: pwsh
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          PR_NUMBERS: ${{ inputs.pr_numbers }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git clone https://github.com/skuza-oss/vodka.git src
+          if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie sklonowac repozytorium VODKA." }
+          Set-Location src
+
+          git config user.name "Custom Build Bot"
+          git config user.email "build@local"
+
+          git checkout $env:BASE_REF
+          if ($LASTEXITCODE -ne 0) { throw "Nie znaleziono bazy: $env:BASE_REF" }
+
+          $baseSha = (git rev-parse --short HEAD).Trim()
+          $manifest = @("Base: $env:BASE_REF ($baseSha)", "Merged PRs:")
+
+          $prs = @($env:PR_NUMBERS -split '[\s,]+' | Where-Object { $_ -match '^\d+$' })
+          foreach ($pr in $prs) {
+            Write-Host "=== Pobieranie i mergowanie PR #$pr ===" -ForegroundColor Cyan
+            git fetch origin "pull/$pr/head:pr-$pr"
+            if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie pobrac PR #$pr." }
+
+            $prTitle = (git log -1 --pretty=%s "pr-$pr").Trim()
+            $prSha = (git rev-parse --short "pr-$pr").Trim()
+
+            git merge --no-edit "pr-$pr"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "KONFLIKT przy mergowaniu PR #$pr! Sporne pliki:" -ForegroundColor Red
+              git diff --name-only --diff-filter=U
+              throw "Zatrzymano build przez konflikt w PR #$pr. Usun ten numer z listy i uruchom ponownie."
+            }
+
+            $manifest += "- #$pr ($prSha): $prTitle"
+          }
+
+          $manifest | Out-File -FilePath "..\build-manifest.txt" -Encoding utf8
+
+      - name: Build portable release
+        shell: pwsh
+        working-directory: src
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($dxc) {
+            $env:DXC = $dxc.FullName
+            Write-Host "Using DXC: $env:DXC"
+          }
+          .\scripts\build-release.ps1 -SkipInstaller
+          if ($LASTEXITCODE -ne 0) { throw "Kompilacja nie powiodla sie (sprawdz bledy Rust/Cargo w logu powyzej)." }
+
+      - name: Collect release archive and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+
+          $zip = Get-ChildItem -Path src -Recurse -Filter "vodka-win64.zip" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($zip) {
+            Copy-Item $zip.FullName -Destination out -Force
+          } else {
+            Get-ChildItem -Path src -Recurse -Include "vodka.exe","vodka-launcher.exe" |
+              Where-Object { $_.FullName -notmatch "\\target\\debug\\" } |
+              Sort-Object LastWriteTime -Descending |
+              Group-Object Name |
+              ForEach-Object { Copy-Item $_.Group[0].FullName -Destination out -Force }
+          }
+
+          Copy-Item build-manifest.txt -Destination out -Force
+          Get-ChildItem out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-custom-build
+          path: out/*
+          if-no-files-found: error
