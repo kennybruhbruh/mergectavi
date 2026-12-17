@@ -1,0 +1,151 @@
+name: Build Custom larp-more-better (Multi-PR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "URL repozytorium LMB (GitHub lub https://git.gtahub.st/larp-more-better/larp-more-better.git)"
+        required: true
+        default: "https://github.com/larp-more-better/larp-more-better.git"
+      base_ref:
+        description: "Baza LMB (np. main, v0.6.3, v0.6.0 lub hash commita)"
+        required: true
+        default: "main"
+      pr_numbers:
+        description: "Numery PR-ow oddzielone spacja (np. 142 lub 142 155)"
+        required: true
+        default: ""
+      cpu_variant:
+        description: "Wariant CPU (x86-64-v3 dla Ryzen 7000/starszych, znver5 dla Ryzen 9000)"
+        type: choice
+        required: true
+        default: "x86-64-v3"
+        options:
+          - x86-64-v3
+          - znver5
+      run_tests:
+        description: "Uruchom testy jednostkowe cargo test -p larp-hle przed buildem"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Clone LMB and merge selected PRs
+        shell: pwsh
+        env:
+          REPO_URL: ${{ inputs.repo_url }}
+          BASE_REF: ${{ inputs.base_ref }}
+          PR_NUMBERS: ${{ inputs.pr_numbers }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git clone $env:REPO_URL src
+          if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie sklonowac repozytorium: $env:REPO_URL" }
+          Set-Location src
+
+          git config user.name "Custom Build Bot"
+          git config user.email "build@local"
+
+          git checkout $env:BASE_REF
+          if ($LASTEXITCODE -ne 0) { throw "Nie znaleziono bazy: $env:BASE_REF" }
+
+          $baseSha = (git rev-parse --short HEAD).Trim()
+          $manifest = @(
+            "Repo: $env:REPO_URL",
+            "Base: $env:BASE_REF ($baseSha)",
+            "Merged PRs:"
+          )
+
+          $prs = @(
+            $env:PR_NUMBERS -split '[\s,]+' |
+              ForEach-Object { $_ -replace '^#', '' } |
+              Where-Object { $_ -match '^\d+$' }
+          )
+
+          foreach ($pr in $prs) {
+            Write-Host "=== Pobieranie i mergowanie PR #$pr ===" -ForegroundColor Cyan
+            git fetch origin "pull/$pr/head:pr-$pr"
+            if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie pobrac PR #$pr z $env:REPO_URL." }
+
+            $prTitle = (git log -1 --pretty=%s "pr-$pr").Trim()
+            $prSha = (git rev-parse --short "pr-$pr").Trim()
+
+            git merge --no-edit "pr-$pr"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "KONFLIKT przy mergowaniu PR #$pr! Sporne pliki:" -ForegroundColor Red
+              git diff --name-only --diff-filter=U
+              throw "Zatrzymano build przez konflikt w PR #$pr."
+            }
+
+            $manifest += "- #$pr ($prSha): $prTitle"
+          }
+
+          $manifest | Out-File -FilePath "..\build-manifest.txt" -Encoding utf8
+
+      - name: Run larp-hle unit tests (optional)
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        working-directory: src
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test -p larp-hle
+          if ($LASTEXITCODE -ne 0) { throw "Testy cargo test -p larp-hle nie powiodly sie." }
+
+      - name: Build larp runtime (release)
+        shell: pwsh
+        working-directory: src
+        env:
+          CPU_VARIANT: ${{ inputs.cpu_variant }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($dxc) {
+            $env:DXC = $dxc.FullName
+            Write-Host "Using DXC: $env:DXC"
+          }
+
+          $env:RUSTFLAGS = "-C target-cpu=$env:CPU_VARIANT"
+          Write-Host "Building apps/larp with RUSTFLAGS='$env:RUSTFLAGS'" -ForegroundColor Cyan
+
+          cargo build --release --manifest-path apps/larp/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Kompilacja apps/larp nie powiodla sie." }
+
+      - name: Collect runtime binary, bindings.ini and manifest
+        shell: pwsh
+        env:
+          CPU_VARIANT: ${{ inputs.cpu_variant }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+
+          $exe = Get-ChildItem -Path "src\target\release" -Filter "larp.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path "src\target\release" -Filter "*.exe" |
+              Where-Object { $_.Name -notmatch "launcher|test" } |
+              Sort-Object Length -Descending |
+              Select-Object -First 1
+          }
+          if (-not $exe) { throw "Nie znaleziono skompilowanego pliku larp.exe w src\target\release." }
+
+          $targetName = if ($env:CPU_VARIANT -eq "znver5") { "larp-znver5.exe" } else { "larp.exe" }
+          Copy-Item $exe.FullName -Destination "out\$targetName" -Force
+
+          $bindings = "src\packaging\frontier-launcher\bindings.ini"
+          if (Test-Path $bindings) {
+            Copy-Item $bindings -Destination "out\bindings.ini" -Force
+          }
+
+          Copy-Item "build-manifest.txt" -Destination "out\build-manifest.txt" -Force
+          Get-ChildItem out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lmb-custom-${{ inputs.cpu_variant }}
+          path: out/*
+          if-no-files-found: error
