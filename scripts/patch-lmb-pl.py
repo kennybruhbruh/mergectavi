@@ -1,6 +1,7 @@
 import re
 import sys
 from pathlib import Path
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("src/launcher")
 SRC = ROOT / "apps" / "larp-launcher" / "src"
@@ -1000,4 +1001,4 @@ if __name__ == "__main__":
     patch_niche()
     patch_legacy_cache()
     patch_window()
-    print("=== Wszystkie łatki launchera zastosowane pomyślnie ===")
+    print("=== Wszystkie latki launchera zastosowane pomyslnie ===")
