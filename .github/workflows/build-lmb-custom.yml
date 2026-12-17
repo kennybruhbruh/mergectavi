@@ -1,10 +1,10 @@
-name: Build Custom larp-more-better (Multi-PR)
+name: Build Custom larp-more-better (Multi-PR + Unlocked Launcher PL)
 
 on:
   workflow_dispatch:
     inputs:
       repo_url:
-        description: "URL repozytorium LMB (GitHub lub https://git.gtahub.st/larp-more-better/larp-more-better.git)"
+        description: "URL repozytorium LMB"
         required: true
         default: "https://github.com/larp-more-better/larp-more-better.git"
       base_ref:
@@ -12,19 +12,34 @@ on:
         required: true
         default: "main"
       pr_numbers:
-        description: "Numery PR-ow oddzielone spacja (np. 142 lub 142 155)"
-        required: true
+        description: "Numery PR-ow oddzielone spacja (puste = czysta baza / sam launcher)"
+        required: false
         default: ""
       cpu_variant:
-        description: "Wariant CPU (x86-64-v3 dla Ryzen 7000/starszych, znver5 dla Ryzen 9000)"
+        description: "Wariant CPU dla larp.exe (x86-64-v3 dla Ryzen 7500F, znver5 dla Ryzen 9000)"
         type: choice
         required: true
         default: "x86-64-v3"
         options:
           - x86-64-v3
           - znver5
+      build_runtime:
+        description: "Zbuduj silnik (larp.exe)"
+        type: boolean
+        required: false
+        default: true
+      build_launcher:
+        description: "Zbuduj odblokowany launcher (larp-launcher.exe + skrot bezposredniej gry)"
+        type: boolean
+        required: false
+        default: true
+      polish_launcher:
+        description: "Przetlumacz launcher na jezyk polski"
+        type: boolean
+        required: false
+        default: true
       run_tests:
-        description: "Uruchom testy jednostkowe cargo test -p larp-hle przed buildem"
+        description: "Uruchom testy jednostkowe cargo test -p larp-hle przed buildem silnika"
         type: boolean
         required: false
         default: false
@@ -33,6 +48,9 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
+      - name: Checkout patch scripts from this repository
+        uses: actions/checkout@v4
+
       - name: Clone LMB and merge selected PRs
         shell: pwsh
         env:
@@ -42,6 +60,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
+          if (Test-Path src) { Remove-Item -Recurse -Force src }
           git clone $env:REPO_URL src
           if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie sklonowac repozytorium: $env:REPO_URL" }
           Set-Location src
@@ -86,7 +105,7 @@ jobs:
           $manifest | Out-File -FilePath "..\build-manifest.txt" -Encoding utf8
 
       - name: Run larp-hle unit tests (optional)
-        if: ${{ inputs.run_tests }}
+        if: ${{ inputs.build_runtime && inputs.run_tests }}
         shell: pwsh
         working-directory: src
         run: |
@@ -95,6 +114,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Testy cargo test -p larp-hle nie powiodly sie." }
 
       - name: Build larp runtime (release)
+        if: ${{ inputs.build_runtime }}
         shell: pwsh
         working-directory: src
         env:
@@ -115,29 +135,63 @@ jobs:
           cargo build --release --manifest-path apps/larp/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw "Kompilacja apps/larp nie powiodla sie." }
 
-      - name: Collect runtime binary, bindings.ini and manifest
+      - name: Patch and build unlocked Polish larp-launcher
+        if: ${{ inputs.build_launcher }}
+        shell: pwsh
+        env:
+          POLISH_LAUNCHER: ${{ inputs.polish_launcher }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $patchArgs = @("scripts\patch-lmb-pl.py", "src\launcher")
+          if ($env:POLISH_LAUNCHER -ne "true") {
+            $patchArgs += "--no-pl"
+          }
+
+          python @patchArgs
+          if ($LASTEXITCODE -ne 0) { throw "Patchowanie launchera nie powiodlo sie." }
+
+          Set-Location src\launcher
+          cargo build --release -p larp-launcher
+          if ($LASTEXITCODE -ne 0) { throw "Kompilacja larp-launcher nie powiodla sie." }
+
+      - name: Collect binaries, bindings.ini and manifest
         shell: pwsh
         env:
           CPU_VARIANT: ${{ inputs.cpu_variant }}
+          BUILD_RUNTIME: ${{ inputs.build_runtime }}
+          BUILD_LAUNCHER: ${{ inputs.build_launcher }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Path out -Force | Out-Null
 
-          $exe = Get-ChildItem -Path "src\target\release" -Filter "larp.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $exe) {
-            $exe = Get-ChildItem -Path "src\target\release" -Filter "*.exe" |
-              Where-Object { $_.Name -notmatch "launcher|test" } |
-              Sort-Object Length -Descending |
-              Select-Object -First 1
+          if ($env:BUILD_RUNTIME -eq "true") {
+            $exe = Get-ChildItem -Path "src\target\release" -Filter "larp.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $exe) {
+              $exe = Get-ChildItem -Path "src\target\release" -Filter "*.exe" |
+                Where-Object { $_.Name -notmatch "launcher|test" } |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+            }
+            if (-not $exe) { throw "Nie znaleziono skompilowanego pliku larp.exe w src\target\release." }
+
+            $targetName = if ($env:CPU_VARIANT -eq "znver5") { "larp-znver5.exe" } else { "larp.exe" }
+            Copy-Item $exe.FullName -Destination "out\$targetName" -Force
+
+            $bindings = "src\packaging\frontier-launcher\bindings.ini"
+            if (Test-Path $bindings) {
+              Copy-Item $bindings -Destination "out\bindings.ini" -Force
+            }
           }
-          if (-not $exe) { throw "Nie znaleziono skompilowanego pliku larp.exe w src\target\release." }
 
-          $targetName = if ($env:CPU_VARIANT -eq "znver5") { "larp-znver5.exe" } else { "larp.exe" }
-          Copy-Item $exe.FullName -Destination "out\$targetName" -Force
+          if ($env:BUILD_LAUNCHER -eq "true") {
+            $launcherExe = Get-ChildItem -Path "src\launcher\target" -Recurse -Filter "larp-launcher.exe" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch "\\debug\\" } |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+            if (-not $launcherExe) { throw "Nie znaleziono skompilowanego pliku larp-launcher.exe." }
 
-          $bindings = "src\packaging\frontier-launcher\bindings.ini"
-          if (Test-Path $bindings) {
-            Copy-Item $bindings -Destination "out\bindings.ini" -Force
+            Copy-Item $launcherExe.FullName -Destination "out\larp-launcher.exe" -Force
           }
 
           Copy-Item "build-manifest.txt" -Destination "out\build-manifest.txt" -Force
