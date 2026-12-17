@@ -61,7 +61,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if (Test-Path src) { Remove-Item -Recurse -Force src }
-          git clone $env:REPO_URL src
+          git clone -c core.autocrlf=false -c core.eol=lf $env:REPO_URL src
           if ($LASTEXITCODE -ne 0) { throw "Nie udalo sie sklonowac repozytorium: $env:REPO_URL" }
           Set-Location src
 
@@ -152,6 +152,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Patchowanie launchera nie powiodlo sie." }
 
           Set-Location src\launcher
+          cargo test -p larp-settings quality_targets
+          if ($LASTEXITCODE -ne 0) { throw "Weryfikacja podpisu compat/v0.6 nie powiodla sie." }
+
           cargo build --release -p larp-launcher
           if ($LASTEXITCODE -ne 0) { throw "Kompilacja larp-launcher nie powiodla sie." }
 
