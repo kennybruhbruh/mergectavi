@@ -69,9 +69,13 @@ jobs:
         run: |
           $root = (Get-Location).Path
           $incDirs = @(
+            "third-party\opus-1.5.2",
+            "third-party\opus-1.5.2\include",
             "third-party\opus-1.5.2\celt",
             "third-party\opus-1.5.2\silk",
-            "third-party\opus-1.5.2\include"
+            "third-party\opus-1.5.2\silk\float",
+            "third-party\opus-1.5.2\silk\fixed",
+            "third-party\opus-1.5.2\src"
           ) | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path $_ }
 
           if ($incDirs.Count -gt 0) {
