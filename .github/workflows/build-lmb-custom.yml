@@ -40,6 +40,9 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Fetch and merge PR #${{ inputs.pr_number }}
         run: |
           git config core.longpaths true
@@ -61,6 +64,25 @@ jobs:
 
           Write-Host "=== Zmienione pliki względem ${{ inputs.base_ref }} ==="
           git diff --stat "${{ inputs.base_ref }}..HEAD" | Tee-Object -FilePath merge-diff.txt
+
+      - name: Configure C compiler & Opus include paths (workaround for \\?\ paths)
+        run: |
+          $root = (Get-Location).Path
+          $incDirs = @(
+            "third-party\opus-1.5.2\celt",
+            "third-party\opus-1.5.2\silk",
+            "third-party\opus-1.5.2\include"
+          ) | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path $_ }
+
+          if ($incDirs.Count -gt 0) {
+            $cflags = ($incDirs | ForEach-Object { "-I$_" }) -join " "
+            "CFLAGS_x86_64_pc_windows_msvc=$cflags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "CFLAGS_x86_64_pc_windows_msvc = $cflags"
+          }
+
+          $x86cpu = Join-Path $root "third-party\opus-1.5.2\celt\x86\x86cpu.h"
+          Write-Host "x86cpu.h present: $(Test-Path $x86cpu)"
+          Get-Command cl.exe -ErrorAction SilentlyContinue | Format-Table Name, Source
 
       - name: Verify Rust toolchain
         run: |
@@ -88,6 +110,21 @@ jobs:
         run: |
           cargo build --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          if (Test-Path "crates\larp-hle\build.rs") {
+            Write-Host "=== crates\larp-hle\build.rs (lines 280-380) ==="
+            Get-Content "crates\larp-hle\build.rs" | Select-Object -Skip 279 -First 101
+          }
+          if (Test-Path ".github\workflows") {
+            Write-Host "=== Upstream workflows ==="
+            Get-ChildItem ".github\workflows" -File | ForEach-Object {
+              Write-Host "--- $($_.Name) ---"
+              Get-Content $_.FullName
+            }
+          }
 
       - name: Stage artifacts
         run: |
