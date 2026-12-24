@@ -104,14 +104,25 @@ jobs:
 
       - name: Build larp.exe
         working-directory: lmb-src
-        shell: bash
+        shell: pwsh
         env:
-          CC: cl
           RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu }}"
           CARGO_TERM_COLOR: always
         run: |
-          which cl
+          $ErrorActionPreference = "Stop"
+          $msvcDir = Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
+          $linkExe = Join-Path $msvcDir "link.exe"
+          if (-not (Test-Path $linkExe)) {
+            throw "MSVC link.exe not found in $msvcDir"
+          }
+          $env:PATH = "$msvcDir;$env:PATH"
+          $env:CC = "cl.exe"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkExe
+          Write-Host "MSVC dir: $msvcDir"
+          Write-Host "cl.exe:   $((Get-Command cl.exe).Source)"
+          Write-Host "link.exe: $((Get-Command link.exe).Source)"
           cargo build --release --locked --target x86_64-pc-windows-msvc -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Diagnose larp-hle build failure
         if: failure()
