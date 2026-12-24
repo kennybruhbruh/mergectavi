@@ -82,6 +82,25 @@ jobs:
           echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
           echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
 
+      - name: Apply texevents.rs read-buffer fix for PR #219 (679ce69)
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "-${PR_TAG}-" != *"-219-"* ]]; then
+            echo "PR #219 nie zostal wybrany - pomijam 679ce69."
+            exit 0
+          fi
+          curl -fsSL "https://github.com/davemathews12/larp-more-better-test/commit/679ce69.diff" -o ../pr219-fix-679ce69.diff
+          if git apply --reverse --check --ignore-space-change --ignore-whitespace ../pr219-fix-679ce69.diff 2>/dev/null; then
+            echo "Commit 679ce69 jest juz zawarty w PR #219 - pomijam."
+          elif git apply --ignore-space-change --ignore-whitespace --check ../pr219-fix-679ce69.diff; then
+            git apply --ignore-space-change --ignore-whitespace ../pr219-fix-679ce69.diff
+          else
+            echo "Standard apply failed for 679ce69, retrying with -C2..."
+            git apply --ignore-space-change --ignore-whitespace -C2 ../pr219-fix-679ce69.diff
+          fi
+
       - name: Apply LMB 0.8.1 Night Lighting patch (engine only)
         if: ${{ inputs.apply_night_lighting }}
         working-directory: lmb-src
