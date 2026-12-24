@@ -1,149 +1,135 @@
-name: Build LMB with PR Merge
+name: Build LMB 0.8.1 (PR #554 + Night Lighting)
 
 on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: "Tag lub branch bazowy (np. v0.8.1 lub main)"
-        required: true
+        description: "Tag lub commit bazowy w larp-more-better"
+        type: string
         default: "v0.8.1"
-        type: string
       pr_number:
-        description: "Numer PR do zmergowania"
-        required: true
+        description: "Numer PR z larp-more-better do nalozenia (zostaw puste, aby pominac)"
+        type: string
         default: "554"
-        type: string
-      bin_name:
-        description: "Nazwa binarki Cargo do zbudowania"
-        required: true
-        default: "larp"
-        type: string
-      build_launcher:
-        description: "Zbuduj również launcher (jeśli PR dotyka katalogu launcher/)"
-        required: false
-        default: false
+      apply_night_lighting:
+        description: "Naloz patches/lmb081.patch (tylko silnik, bez launcher/)"
         type: boolean
+        default: true
+      target_cpu:
+        description: "Docelowa architektura CPU (znver4 = 7500F, znver5 = 9800X3D)"
+        type: choice
+        default: "znver4"
+        options:
+          - znver4
+          - x86-64-v3
+          - znver5
 
 jobs:
-  build-windows:
+  build:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout upstream LMB
+      - name: Checkout local repository (patches)
+        uses: actions/checkout@v4
+        with:
+          path: local-repo
+
+      - name: Checkout larp-more-better
         uses: actions/checkout@v4
         with:
           repository: larp-more-better/larp-more-better
           ref: ${{ inputs.base_ref }}
-          fetch-depth: 0
-          submodules: recursive
+          path: lmb-src
 
-      - name: Setup MSVC Developer Environment
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Fetch and merge PR #${{ inputs.pr_number }}
+      - name: Apply PR patch (#${{ inputs.pr_number }})
+        if: ${{ inputs.pr_number != '' }}
+        working-directory: lmb-src
+        shell: bash
         run: |
-          git config core.longpaths true
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          set -euo pipefail
+          PR_NUM="${{ inputs.pr_number }}"
+          curl -fsSL "https://github.com/larp-more-better/larp-more-better/pull/${PR_NUM}.diff" -o ../pr.diff
+          if git apply --ignore-space-change --ignore-whitespace --check ../pr.diff; then
+            git apply --ignore-space-change --ignore-whitespace ../pr.diff
+          else
+            echo "Standard apply failed for PR #${PR_NUM}, retrying with -C2..."
+            git apply --ignore-space-change --ignore-whitespace -C2 ../pr.diff
+          fi
 
-          git fetch origin "pull/${{ inputs.pr_number }}/head:pr-${{ inputs.pr_number }}"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Nie udało się pobrać PR #${{ inputs.pr_number }}."
+      - name: Apply LMB 0.8.1 Night Lighting patch (engine only)
+        if: ${{ inputs.apply_night_lighting }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH_FILE="../local-repo/patches/lmb081.patch"
+          if [ ! -f "$PATCH_FILE" ]; then
+            echo "::error::Nie znaleziono pliku $PATCH_FILE w repozytorium."
             exit 1
-          }
+          fi
+          if git apply --ignore-space-change --ignore-whitespace --exclude='launcher/*' --check "$PATCH_FILE"; then
+            git apply --ignore-space-change --ignore-whitespace --exclude='launcher/*' "$PATCH_FILE"
+          else
+            echo "Standard apply failed for lmb081.patch, retrying with -C2..."
+            git apply --ignore-space-change --ignore-whitespace --exclude='launcher/*' -C2 "$PATCH_FILE"
+          fi
 
-          git merge --no-edit "pr-${{ inputs.pr_number }}"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Wykryto konflikt podczas merge'a! Pliki z konfliktem:"
-            git diff --name-only --diff-filter=U
-            exit 1
-          }
-
-          Write-Host "=== Zmienione pliki względem ${{ inputs.base_ref }} ==="
-          git diff --stat "${{ inputs.base_ref }}..HEAD" | Tee-Object -FilePath merge-diff.txt
-
-      - name: Configure C compiler & Opus include paths (workaround for \\?\ paths)
+      - name: Show applied changes
+        working-directory: lmb-src
+        shell: bash
         run: |
-          $root = (Get-Location).Path
-          $incDirs = @(
-            "third-party\opus-1.5.2",
-            "third-party\opus-1.5.2\include",
-            "third-party\opus-1.5.2\celt",
-            "third-party\opus-1.5.2\silk",
-            "third-party\opus-1.5.2\silk\float",
-            "third-party\opus-1.5.2\silk\fixed",
-            "third-party\opus-1.5.2\src"
-          ) | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path $_ }
+          git status --short
+          git diff --stat
 
-          if ($incDirs.Count -gt 0) {
-            $cflags = ($incDirs | ForEach-Object { "-I$_" }) -join " "
-            "CFLAGS_x86_64_pc_windows_msvc=$cflags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "CFLAGS_x86_64_pc_windows_msvc = $cflags"
-          }
-
-          $x86cpu = Join-Path $root "third-party\opus-1.5.2\celt\x86\x86cpu.h"
-          Write-Host "x86cpu.h present: $(Test-Path $x86cpu)"
-          Get-Command cl.exe -ErrorAction SilentlyContinue | Format-Table Name, Source
-
-      - name: Verify Rust toolchain
+      - name: Setup Rust toolchain
+        working-directory: lmb-src
+        shell: bash
         run: |
-          rustup show
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
           rustc --version
           cargo --version
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lmb-src -> target
+          key: lmb-${{ inputs.base_ref }}-${{ inputs.target_cpu }}
 
-      - name: Build ${{ inputs.bin_name }}.exe (release)
+      - name: Build larp.exe
+        working-directory: lmb-src
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu }}"
+          CARGO_TERM_COLOR: always
         run: |
-          cargo build --release --bin "${{ inputs.bin_name }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p larp
 
-          if (-not (Test-Path "target\release\${{ inputs.bin_name }}.exe")) {
-            Write-Host "::error::Brak pliku target\release\${{ inputs.bin_name }}.exe. Znalezione binarki:"
-            Get-ChildItem "target\release\*.exe" -ErrorAction SilentlyContinue
-            exit 1
-          }
-
-      - name: Build launcher (optional)
-        if: ${{ inputs.build_launcher }}
-        working-directory: launcher
+      - name: Package binary and metadata
+        working-directory: lmb-src
+        shell: bash
         run: |
-          cargo build --release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          set -euo pipefail
+          mkdir -p ../dist
+          OUT_NAME="larp.exe"
+          if [ "${{ inputs.target_cpu }}" = "znver5" ]; then
+            OUT_NAME="larp-znver5.exe"
+          fi
+          cp "target/x86_64-pc-windows-msvc/release/larp.exe" "../dist/$OUT_NAME"
+          (cd ../dist && sha256sum "$OUT_NAME" > SHA256SUMS.txt)
+          cat <<EOF > ../dist/BUILD_INFO.txt
+          base_ref=${{ inputs.base_ref }}
+          pr_number=${{ inputs.pr_number }}
+          night_lighting=${{ inputs.apply_night_lighting }}
+          target_cpu=${{ inputs.target_cpu }}
+          output_name=$OUT_NAME
+          EOF
+          ls -lh ../dist
 
-      - name: Diagnostics on failure
-        if: failure()
-        run: |
-          if (Test-Path "crates\larp-hle\build.rs") {
-            Write-Host "=== crates\larp-hle\build.rs (lines 280-380) ==="
-            Get-Content "crates\larp-hle\build.rs" | Select-Object -Skip 279 -First 101
-          }
-          if (Test-Path ".github\workflows") {
-            Write-Host "=== Upstream workflows ==="
-            Get-ChildItem ".github\workflows" -File | ForEach-Object {
-              Write-Host "--- $($_.Name) ---"
-              Get-Content $_.FullName
-            }
-          }
-
-      - name: Stage artifacts
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item "target\release\${{ inputs.bin_name }}.exe" "dist\" -Force
-          Copy-Item "merge-diff.txt" "dist\" -Force
-          if (Test-Path "launcher\target\release") {
-            Get-ChildItem "launcher\target\release\*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination "dist\" -Force
-          }
-          Get-ChildItem dist
-
-      - name: Upload built binaries
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lmb-${{ inputs.base_ref }}-pr${{ inputs.pr_number }}
+          name: larp-${{ inputs.base_ref }}-pr${{ inputs.pr_number || 'none' }}-nl-${{ inputs.target_cpu }}
           path: dist/
           retention-days: 14
-          if-no-files-found: error
