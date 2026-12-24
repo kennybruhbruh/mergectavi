@@ -1,4 +1,4 @@
-name: "Build LMB 0.8.1 (PR #554 + Night Lighting)"
+name: Build LMB 0.8.1 (Multi-PR + Night Lighting)
 
 on:
   workflow_dispatch:
@@ -7,8 +7,8 @@ on:
         description: "Tag lub commit bazowy w larp-more-better"
         type: string
         default: "v0.8.1"
-      pr_number:
-        description: "Numer PR z larp-more-better do nalozenia (zostaw puste, aby pominac)"
+      pr_numbers:
+        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554, 596; puste = pomin)"
         type: string
         default: "554"
       apply_night_lighting:
@@ -42,20 +42,45 @@ jobs:
           ref: ${{ inputs.base_ref }}
           path: lmb-src
 
-      - name: Apply PR patch (#${{ inputs.pr_number }})
-        if: ${{ inputs.pr_number != '' }}
+      - name: Apply PR patches
         working-directory: lmb-src
         shell: bash
         run: |
           set -euo pipefail
-          PR_NUM="${{ inputs.pr_number }}"
-          curl -fsSL "https://github.com/larp-more-better/larp-more-better/pull/${PR_NUM}.diff" -o ../pr.diff
-          if git apply --ignore-space-change --ignore-whitespace --check ../pr.diff; then
-            git apply --ignore-space-change --ignore-whitespace ../pr.diff
-          else
-            echo "Standard apply failed for PR #${PR_NUM}, retrying with -C2..."
-            git apply --ignore-space-change --ignore-whitespace -C2 ../pr.diff
+          PR_CLEAN=$(printf '%s' "${{ inputs.pr_numbers }}" | tr ',;#' '   ')
+          read -ra PRS <<< "$PR_CLEAN" || true
+
+          if [ "${#PRS[@]}" -eq 0 ]; then
+            echo "Brak numerow PR - pomijam nakladanie PR."
+            echo "PR_TAG=none" >> "$GITHUB_ENV"
+            echo "PR_NORMALIZED=none" >> "$GITHUB_ENV"
+            exit 0
           fi
+
+          for PR_NUM in "${PRS[@]}"; do
+            if [[ ! "$PR_NUM" =~ ^[0-9]+$ ]]; then
+              echo "::error::Niepoprawny numer PR: '$PR_NUM'. Podaj same liczby oddzielone przecinkiem lub spacja."
+              exit 1
+            fi
+
+            echo "=== Pobieranie i nakladanie PR #${PR_NUM} ==="
+            curl -fsSL "https://github.com/larp-more-better/larp-more-better/pull/${PR_NUM}.diff" -o "../pr-${PR_NUM}.diff"
+
+            if git apply --ignore-space-change --ignore-whitespace --check "../pr-${PR_NUM}.diff"; then
+              git apply --ignore-space-change --ignore-whitespace "../pr-${PR_NUM}.diff"
+            elif git apply --ignore-space-change --ignore-whitespace -C2 --check "../pr-${PR_NUM}.diff"; then
+              echo "Standard apply failed for PR #${PR_NUM}, applying with -C2..."
+              git apply --ignore-space-change --ignore-whitespace -C2 "../pr-${PR_NUM}.diff"
+            else
+              echo "Direct apply failed for PR #${PR_NUM}, trying --3way..."
+              git apply --ignore-space-change --ignore-whitespace --3way "../pr-${PR_NUM}.diff"
+            fi
+          done
+
+          PR_TAG=$(IFS=-; echo "${PRS[*]}")
+          PR_NORMALIZED=$(IFS=,; echo "${PRS[*]}")
+          echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
+          echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
 
       - name: Apply LMB 0.8.1 Night Lighting patch (engine only)
         if: ${{ inputs.apply_night_lighting }}
@@ -80,7 +105,7 @@ jobs:
         shell: bash
         run: |
           git status --short
-          git diff --stat
+          git diff HEAD --stat
 
       - name: Setup Rust toolchain
         working-directory: lmb-src
@@ -147,7 +172,7 @@ jobs:
           (cd ../dist && sha256sum "$OUT_NAME" > SHA256SUMS.txt)
           cat <<EOF > ../dist/BUILD_INFO.txt
           base_ref=${{ inputs.base_ref }}
-          pr_number=${{ inputs.pr_number }}
+          pr_numbers=${PR_NORMALIZED}
           night_lighting=${{ inputs.apply_night_lighting }}
           target_cpu=${{ inputs.target_cpu }}
           output_name=$OUT_NAME
@@ -157,6 +182,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: larp-${{ inputs.base_ref }}-pr${{ inputs.pr_number || 'none' }}-nl-${{ inputs.target_cpu }}
+          name: larp-${{ inputs.base_ref }}-pr${{ env.PR_TAG }}-nl-${{ inputs.target_cpu }}
           path: dist/
           retention-days: 14
