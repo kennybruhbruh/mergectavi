@@ -1,4 +1,4 @@
-name: Build LMB 0.8.1 (PR #554 + Night Lighting)
+name: "Build LMB 0.8.1 (PR #554 + Night Lighting)"
 
 on:
   workflow_dispatch:
