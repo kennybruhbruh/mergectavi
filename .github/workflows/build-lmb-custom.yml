@@ -97,14 +97,30 @@ jobs:
           workspaces: lmb-src -> target
           key: lmb-${{ inputs.base_ref }}-${{ inputs.target_cpu }}
 
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Build larp.exe
         working-directory: lmb-src
         shell: bash
         env:
+          CC: cl
           RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu }}"
           CARGO_TERM_COLOR: always
         run: |
+          which cl
           cargo build --release --locked --target x86_64-pc-windows-msvc -p larp
+
+      - name: Diagnose larp-hle build failure
+        if: failure()
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          ls -la third-party/opus-1.5.2/celt || true
+          ls -la third-party/opus-1.5.2/celt/x86 || true
+          nl -ba crates/larp-hle/build.rs | sed -n '280,375p' || true
 
       - name: Package binary and metadata
         working-directory: lmb-src
