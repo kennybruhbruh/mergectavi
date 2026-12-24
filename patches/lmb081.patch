@@ -1,0 +1,1686 @@
+diff --git a/apps/larp/src/globes.rs b/apps/larp/src/globes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..595b9e09d70f433933e52df8f5b88f866e1594ab
+--- /dev/null
++++ b/apps/larp/src/globes.rs
+@@ -0,0 +1,222 @@
++//! Night lighting for the globe lamp family in the 1.0.2.1 distant-light atlas.
++//! Limit the high-detail lamp to the near field. When streaming is busy, the detailed
++//! light can alternate in and out even while the camera is stationary.
++//! Only use the static records for the distance-based replacement.
++use super::{At, get};
++use std::sync::Mutex;
++
++const POOL_END_M: f32 = 850.0;
++const POOL_FADE_M: f32 = POOL_END_M - 200.0;
++
++#[inline]
++fn pool_fade(distance_sq: f32) -> f32 {
++    if distance_sq >= POOL_END_M * POOL_END_M {
++        return 0.0;
++    }
++    if distance_sq <= POOL_FADE_M * POOL_FADE_M {
++        return 1.0;
++    }
++    let v = (POOL_END_M - distance_sq.sqrt()) / (POOL_END_M - POOL_FADE_M);
++    v * v * (3.0 - 2.0 * v)
++}
++
++#[repr(C, align(16))]
++#[derive(Default)]
++struct Vector([f32; 4]);
++
++#[derive(Default)]
++struct Tile {
++    identity: [usize; 4],
++    slots: Vec<u16>,
++}
++
++// The far atlas does not contain prop model IDs. Match point-light profiles
++// observed on globe children (RGB, light power, preset). Exclude unpowered
++// variants, spots, traffic signals and non-static lights.
++fn profile(rgb: u32, power: f32, preset: u16) -> bool {
++    match (rgb, preset) {
++        (0xffe5f2ff, 0) => matches!(power, 64.0 | 120.0 | 218.0 | 250.0 | 500.0),
++        (0xffffddcb, 0) => (power - 368.63).abs() < 0.01,
++        // Amber globes on divided streets and lilac path lamps.
++        (0xff0e89ff, 7) => power == 800.0,
++        (0xfff2e1ff, 7) => power == 160.0,
++        (0xff57a7ff, 7) => power == 636.0,
++        (0xff005aff, 6) | (0xffd7fff9, 0) => power == 325.0,
++        (0xfff2e1ff, 4) => power == 500.0,
++        (0xffd0fff0, 0) => power == 320.0,
++        (0xffb5f6ff, 0) => power == 40.0,
++        _ => false,
++    }
++}
++
++impl Tile {
++    // All reads take place in the game's synchronous update. Cache indices
++    // only. Revalidate each array on registry growth, compaction or reload.
++    unsafe fn index(&mut self, data: usize, n: usize, id: usize) {
++        unsafe {
++            let positions = get::<usize>(data);
++            let key = [data, positions, n, id];
++            if self.identity == key {
++                return;
++            }
++            self.identity = [0; 4];
++            self.slots.clear();
++            for a in [0, 1, 2, 6, 8, 9, 10] {
++                if get::<u16>(data + 16 * a + 8) as usize != n || get::<usize>(data + 16 * a) == 0 {
++                    return;
++                }
++            }
++            let rgb = get::<usize>(data + 16);
++            let power = get::<usize>(data + 32);
++            let flags = get::<usize>(data + 96);
++            let preset = get::<usize>(data + 128);
++            let kind = get::<usize>(data + 144);
++            let extra = get::<usize>(data + 160);
++            for j in 0..n {
++                if get::<u8>(kind + j) == 1
++                    && get::<u8>(extra + j) == 0
++                    && get::<u16>(flags + 2 * j) == 0
++                    && profile(get(rgb + 4 * j), get(power + 4 * j), get(preset + 2 * j))
++                {
++                    self.slots.push(j as u16);
++                }
++            }
++            self.identity = key;
++        }
++    }
++}
++
++// SAFETY: game thread only, after the build hash and game clock have been
++// verified. This is the live table used by the title's LOD light renderer.
++pub(super) unsafe fn draw(t: &At, night: u32) {
++    if !t.globe_model || night == 0 {
++        return;
++    }
++    static CACHE: Mutex<Vec<Tile>> = Mutex::new(Vec::new());
++    unsafe {
++        if get::<u8>(t.g(0x6b526ec)) != 1 {
++            return;
++        }
++        let table = t.g(0x8982230);
++        let capacity = get::<u32>(table);
++        let count = get::<u32>(table + 4);
++        let rows = get::<usize>(table + 8);
++        if count == 0 || count > capacity || capacity > 65535 || rows == 0 {
++            return;
++        }
++        let cam: extern "system" fn(&mut Vector) = std::mem::transmute(t.f(0x208dc20));
++        let rotation: extern "system" fn(&mut Vector, i32) = std::mem::transmute(t.f(0x3ce1a50));
++        let fov: extern "system" fn() -> f32 = std::mem::transmute(t.f(0x3ce1a90));
++        let light: extern "system" fn(&Vector, i32, i32, i32, f32, f32) =
++            std::mem::transmute(t.f(0x3c34b80));
++        let mut eye = Vector::default();
++        let mut angles = Vector::default();
++        cam(&mut eye);
++        rotation(&mut angles, 2);
++        let [x, y, z, _] = eye.0;
++        let (sp, cp) = angles.0[0].sin_cos();
++        let (sy, cy) = angles.0[2].sin_cos();
++        let half = (fov().clamp(5.0, 160.0).to_radians() * 0.5).tan();
++        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++        cache.resize_with(count as usize, Tile::default);
++        for (i, tile) in cache.iter_mut().enumerate() {
++            let row = rows + i * 64;
++            let data = get::<usize>(row + 32);
++            if data == 0 {
++                continue;
++            }
++            let n = get::<u16>(data + 88) as usize;
++            if n == 0 {
++                continue;
++            }
++            tile.index(data, n, get::<u32>(row + 48) as usize);
++            for &slot in &tile.slots {
++                let j = slot as usize;
++                let [a, b, c] = get::<[f32; 3]>(tile.identity[1] + j * 12);
++                let (dx, dy, dz) = (a - x, b - y, c - z);
++                let ahead = dy * cy - dx * sy;
++                let depth = ahead * cp + dz * sp;
++                // Conservative view cone including roll, ultrawide and light radius.
++                let side = dx * cy + dy * sy;
++                let up = dz * cp - ahead * sp;
++                if depth < -15.0
++                    || side * side + up * up > ((depth + 15.0) * half * 3.0 + 15.0).powi(2)
++                {
++                    continue;
++                }
++                // Use the full 3D camera distance. Only the added pool has
++                // this cap. The title still owns its distant sprite.
++                let d2 = dx * dx + dy * dy + dz * dz;
++                let pool = pool_fade(d2);
++                if pool == 0.0 {
++                    continue;
++                }
++                // Overlap the 32 m prop handoff. A streaming
++                // flag must never switch a whole street on and off.
++                let u = ((d2 - 24.0 * 24.0) / (38.0 * 38.0 - 24.0 * 24.0)).clamp(0.0, 1.0);
++                let blend = u * u * (3.0 - 2.0 * u);
++                if blend == 0.0 {
++                    continue;
++                }
++                let coverage = 1.0 / (1.0 + d2 * half * half / 1300000.0);
++                let rgb = get::<u32>(get::<usize>(data + 16) + 4 * j);
++                let power = get::<f32>(get::<usize>(data + 32) + 4 * j);
++                let gain = night as f32 * blend * pool * coverage / 255.0;
++                light(
++                    &Vector([a, b, c, 0.0]),
++                    (rgb & 255) as i32,
++                    ((rgb >> 8) & 255) as i32,
++                    ((rgb >> 16) & 255) as i32,
++                    12.0,
++                    power * 0.65 * gain,
++                );
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{pool_fade, profile};
++
++    #[test]
++    fn globe_pool_uses_a_smooth_850_metre_limit() {
++        assert_eq!(pool_fade(650.0 * 650.0), 1.0);
++        assert_eq!(pool_fade(750.0 * 750.0), 0.5);
++        assert_eq!(pool_fade(510.0 * 510.0 + 680.0 * 680.0), 0.0);
++        let mut previous = 1.0;
++        for i in 0..=200_000 {
++            let metres = i as f32 * 0.005;
++            let gain = pool_fade(metres * metres);
++            assert!((0.0..=1.0).contains(&gain));
++            assert!(gain <= previous + 1e-6 && previous - gain < 0.00004);
++            if metres >= 850.0 {
++                assert_eq!(gain, 0.0);
++            }
++            previous = gain;
++        }
++    }
++
++    #[test]
++    fn globe_profiles_require_rgb_power_and_preset() {
++        for power in [64.0, 120.0, 218.0, 250.0, 500.0] {
++            assert!(profile(0xffe5f2ff, power, 0));
++        }
++        for (rgb, power, preset) in [
++            (0xffffddcb, 368.63, 0),
++            (0xff0e89ff, 800.0, 7),
++            (0xfff2e1ff, 160.0, 7),
++            (0xff57a7ff, 636.0, 7),
++            (0xff005aff, 325.0, 6),
++            (0xffd7fff9, 325.0, 0),
++            (0xfff2e1ff, 500.0, 4),
++            (0xffd0fff0, 320.0, 0),
++            (0xffb5f6ff, 40.0, 0),
++        ] {
++            assert!(profile(rgb, power, preset));
++            assert!(!profile(rgb, 0.0, preset));
++            assert!(!profile(rgb, power, 99));
++            assert!(!profile(0, power, preset));
++        }
++    }
++}
+diff --git a/apps/larp/src/weather.rs b/apps/larp/src/weather.rs
+index 51e5e5769ceb293544cc19ddb123c4218d4e79a3..6a9de8425023d200501cc3359320c63d407231d9 100644
+--- a/apps/larp/src/weather.rs
++++ b/apps/larp/src/weather.rs
+@@ -37,6 +37,7 @@ const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
+ struct At {
+     w: Weather,
+     base: usize,
++    globe_model: bool,
+ }
+ 
+ static AT: OnceLock<At> = OnceLock::new();
+@@ -229,7 +230,34 @@ unsafe fn put<T>(addr: usize, value: T) {
+     unsafe { (addr as *mut T).write_unaligned(value) }
+ }
+ 
++#[path = "globes.rs"]
++mod globes;
++
+ impl At {
++    // 1.0.2.1 model lookup used by IS_MODEL_VALID. Run on the game thread
++    // before streaming builds the post and its light child. The registry can
++    // unload/rebind a model, so never retain a guest pointer between ticks.
++    unsafe fn refresh_globe(&self) {
++        if !self.globe_model {
++            return;
++        }
++        const GLOBE: u64 = 0x0029_240b_6bd0_d6a0;
++        unsafe {
++            let lookup: extern "system" fn(u64, *mut u32, u32) -> usize =
++                std::mem::transmute(self.f(0x00bf810));
++            let mut index = 0x3f_ffff;
++            let model = lookup(GLOBE, &mut index, 0);
++            if model != 0
++                && get::<u64>(model + 0x60) == GLOBE
++                && get::<u32>(model + 0x48) == 0x409a_e3fc // globe bounds
++                && get::<f32>(model + 0x3c) == 60.0
++            {
++                put(model + 0x3c, 32.0_f32);
++                tracing::info!("lighting: using the close globe model inside the stable near range");
++            }
++        }
++    }
++
+     fn g(&self, rva: usize) -> usize {
+         self.base + rva
+     }
+@@ -356,6 +384,56 @@ fn time_of_day_fraction(dt: &DateTime) -> f32 {
+     h / 24.0
+ }
+ 
++// Noon-to-noon calendar index. Before noon use the previous civil day, including
++// on 1 January and across leap days. The title uses zero-based months.
++fn window_night(c: &DateTime) -> u32 {
++    const START: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
++    let y = c.year - 1;
++    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0);
++    let date = 365 * y + y / 4 - y / 100 + y / 400 + START[c.month as usize]
++        + i32::from(leap && c.month >= 2) + c.day;
++    (date - i32::from(c.hour < 12)) as u32
++}
++
++// Carry the blend and the date in one atomic word, so a draw cannot see a
++// new date with the previous evening's blend. Use native distant colours by day.
++fn window_state(c: &DateTime) -> u32 {
++    let hours_from_noon = (time_of_day_fraction(c) * 24.0 - 12.0).abs();
++    let t = ((hours_from_noon - 5.0) / 2.0).clamp(0.0, 1.0);
++    let fade = (t * t * (3.0 - 2.0 * t) * 255.0).round() as u32;
++    window_night(c) | (fade << 24)
++}
++
++// VISE's hour buttons can wrap the time without advancing the calendar.
++// Count only those missing midnights. A real date rollover already contributes
++// one day. Going backwards must recover the same night, including after 00:00.
++#[derive(Default)]
++struct WindowClock {
++    previous: Option<(u32, i32)>,
++    offset: i32,
++}
++
++impl WindowClock {
++    fn sample(&mut self, clock: &DateTime) -> u32 {
++        let state = window_state(clock);
++        let night = state & 0x00ff_ffff;
++        let day = night + u32::from(clock.hour < 12);
++        if let Some((prev, hour)) = self.previous.replace((day, clock.hour)) {
++            if day == prev {
++                if hour >= 18 && clock.hour < 6 {
++                    self.offset = self.offset.wrapping_add(1);
++                } else if hour < 6 && clock.hour >= 18 {
++                    self.offset = self.offset.wrapping_sub(1);
++                }
++            } else if day.abs_diff(prev) > 1 {
++                // A calendar seek or new save supersedes time-only stepping.
++                self.offset = 0;
++            }
++        }
++        (state & 0xff00_0000) | (night.wrapping_add_signed(self.offset) & 0x00ff_ffff)
++    }
++}
++
+ fn clock_is_valid(c: &DateTime) -> bool {
+     (1970..2600).contains(&c.year)
+         && (0..12).contains(&c.month)
+@@ -1176,6 +1254,8 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
+ extern "system" fn hook_update_dynamic() {
+     let t = at();
+ 
++    unsafe { t.refresh_globe() };
++
+     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
+     unsafe {
+         let g = &t.w.globals;
+@@ -1214,6 +1294,14 @@ extern "system" fn hook_update_dynamic() {
+             return;
+         }
+ 
++        // Follow the displayed date, independent of the seasonal weather offsets.
++        static CLOCK: std::sync::Mutex<WindowClock> = std::sync::Mutex::new(WindowClock {
++            previous: None, offset: 0,
++        });
++        let sample = CLOCK.lock().unwrap_or_else(|e| e.into_inner()).sample(&clk);
++        larp_gpu::set_window_night(sample);
++        globes::draw(t, sample >> 24);
++
+         // Prime the runtime `DayPattern` map once tables are populated.
+         let _ = ensure_season_map(t);
+ 
+@@ -1606,7 +1694,10 @@ fn install_fix(blake3_hex: &str, base: usize) {
+     ) {
+         Ok(placed) => {
+             // Publish `AT` ONLY after all 11 hooks succeed atomically.
+-            let _ = AT.set(At { w, base });
++            let globe_model = blake3_hex.eq_ignore_ascii_case(
++                "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
++            );
++            let _ = AT.set(At { w, base, globe_model });
+             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
+         }
+         Err(why) => {
+@@ -1617,6 +1708,64 @@ fn install_fix(blake3_hex: &str, base: usize) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn window_clock_tracks_hour_buttons_and_real_dates_both_ways() {
++        for advance_date in [false, true] {
++            let mut clock = super::WindowClock::default();
++            let start = super::DateTime {
++                year: 2026, month: 11, day: 10, hour: 23, ..Default::default()
++            };
++            let base = super::window_night(&start);
++            for t in (23..=191).chain((0..191).rev()) {
++                let c = super::DateTime {
++                    day: start.day + if advance_date { t / 24 } else { 0 },
++                    hour: t % 24, ..start
++                };
++                let result = clock.sample(&c);
++                assert_eq!(result & 0x00ff_ffff, base + ((t + 12) / 24) as u32 - 1);
++                assert_eq!(result >> 24, super::window_state(&c) >> 24);
++                assert_eq!(clock.sample(&c), result);
++            }
++        }
++    }
++
++    #[test]
++    fn distant_rooms_fade_without_reseeding() {
++        let state = |hour| super::window_state(&super::DateTime {
++            year: 2026, month: 11, day: 31, hour, ..Default::default()
++        });
++        assert_eq!(state(12) >> 24, 0);
++        assert_eq!(state(5) >> 24, 255);
++        assert_eq!(state(7) >> 24, 0);
++        assert_eq!(state(17) >> 24, 0);
++        assert_eq!(state(19) >> 24, 255);
++        assert_eq!(state(18) >> 24, 128);
++        assert_eq!(state(6) >> 24, 128);
++        assert_eq!(state(18) & 0x00ff_ffff, state(23) & 0x00ff_ffff);
++    }
++
++    #[test]
++    fn night_windows_follow_the_evening_date() {
++        let night = |year, month, day, hour| super::window_night(&super::DateTime {
++            year, month, day, hour, ..Default::default()
++        });
++        for ((y, m, d), (ny, nm, nd)) in [
++            ((2025, 11, 31), (2026, 0, 1)),
++            ((2024, 1, 28), (2024, 1, 29)),
++            ((2024, 1, 29), (2024, 2, 1)),
++            ((2100, 1, 28), (2100, 2, 1)),
++            ((2000, 1, 29), (2000, 2, 1)),
++            ((2026, 3, 30), (2026, 4, 1)),
++            ((2026, 5, 14), (2026, 5, 15)),
++        ] {
++            let evening = night(y, m, d, 23);
++            assert_eq!(evening, night(ny, nm, nd, 0));
++            assert_eq!(evening, night(ny, nm, nd, 11));
++            assert_eq!(evening + 1, night(ny, nm, nd, 12));
++            assert_eq!(evening + 1, night(ny, nm, nd, 23));
++        }
++    }
++
+     use super::{
+         AT, AtomicUsize, FREEROAM_TIMEOUT_SEC, MAX_SUBSEASONS, MAX_WEATHER_TYPES, Ordering,
+         POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap, install_all_atomic,
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 1e30f21ab7d9a47018c24d885aed52a1bc5893e7..5dbd78c2228d3b98521e25f86e2e0a6a4670afab 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -2899,6 +2899,36 @@ pub(crate) fn compute_uav(list: &HostList) {
+     );
+ }
+ 
++/// The first lane of a visible wave atomically reserves slots in the
++/// draw arguments. Order the counter reset and depth pyramid before it.
++pub(crate) fn prepare_window_cull(list: &HostList) {
++    flush(list);
++    list.mark_work();
++    record(
++        &list.list7,
++        &[Global {
++            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
++            access: [ACCESS_COMMON, ACCESS_COMMON],
++        }],
++        &[],
++    );
++}
++
++/// Window culling publishes both the visible-instance list and indirect draw
++/// counts. Finish the UAV stores before either graphics consumer can read them.
++pub(crate) fn finish_window_cull(list: &HostList) {
++    flush(list);
++    list.mark_work();
++    record(
++        &list.list7,
++        &[Global {
++            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
++            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
++        }],
++        &[],
++    );
++}
++
+ /// Records the wait `wait` of the layer's own into `list`: its global
+ /// barrier ([`Wait::global`]).
+ pub(crate) fn wait(list: &HostList, wait: Wait) {
+diff --git a/crates/larp-gpu/src/cullfirst.rs b/crates/larp-gpu/src/cullfirst.rs
+index 6df31ff8cfa1a920224cf561a9cdda78ecfaf428..4d1ba10297c8ea5632f425f5c43ab1ecabdfdb80 100644
+--- a/crates/larp-gpu/src/cullfirst.rs
++++ b/crates/larp-gpu/src/cullfirst.rs
+@@ -54,6 +54,7 @@ pub(crate) fn in_chain(name: &str) -> bool {
+         || has("BatchNoCull")
+         || has("CullMaskPass")
+         || n == "CS_Visibility"
++        || n == "CS_DistanceWindowEmissivesCulling"
+ }
+ 
+ /// Whether a `stage` shader with `container` is part of the culling chain
+@@ -62,6 +63,20 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
+     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+ }
+ 
++/// Protect the matching window draws from asynchronous pipeline skips too.
++/// The detailed programs share names with unrelated surface materials.
++/// Only these exact Series X programs participate in the handoff.
++pub(crate) fn window_draw(hash: &str) -> bool {
++    matches!(
++        hash,
++        "81749e9de9a48b7b"
++            | "5661fc67ffeefd94"
++            | "2deec721a63fe8a5"
++            | "7bdefdfde461f6e3"
++            | "ee41ebc3eb3fbbdc"
++    )
++}
++
+ /// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+ /// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is made
+ /// ([`shadow_wait`]).
+@@ -120,6 +135,18 @@ mod tests {
+         assert_eq!(program_name(b"nothing here"), None);
+     }
+ 
++    #[test]
++    fn keeps_both_window_models_without_matching_generic_materials() {
++        assert!(of_container("compute", b"CS_DistanceWindowEmissivesCulling_8ff56a6e_Wrapped"));
++        assert!(!of_container("pixel", b"PS_DeferredTextured_4dbafe93_Wrapped"));
++        assert!(window_draw("2deec721a63fe8a5"));
++        assert!(window_draw("7bdefdfde461f6e3"));
++        assert!(window_draw("ee41ebc3eb3fbbdc"));
++        assert!(window_draw("81749e9de9a48b7b"));
++        assert!(window_draw("5661fc67ffeefd94"));
++        assert!(!window_draw("7bdefdfde461f6e4"));
++    }
++
+     #[test]
+     fn the_chain_is_known_by_name() {
+         for n in [
+@@ -134,6 +161,7 @@ mod tests {
+             "x:CS_BatchCullMeshlets_Prev_deadbeef",
+             "CS_Tree_BatchCull",
+             "CS_Visibility",
++            "group:CS_DistanceWindowEmissivesCulling_8ff56a6e",
+             "CS_CullMaskPass",
+         ] {
+             assert!(in_chain(n), "{n}");
+@@ -142,6 +170,7 @@ mod tests {
+             "CS_LodBlend",
+             "CS_RaytracingResolve",
+             "PS_Visibility2",
++            "PS_DistantWindowEmissives",
+             "CS_Tonemap_0123abcd",
+         ] {
+             assert!(!in_chain(n), "{n}");
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0699dc29dfc7058d312bcadeb7b959fb3f829c97..4274ef8e33bc20746c2ff511adaca12054611d51 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2095,6 +2095,8 @@ impl Drop for State {
+     }
+ }
+ 
++const WINDOW_CULL: &str = "a1f6cdf8874960a9";
++
+ impl State {
+     /// Flushes this list's local draw/dispatch tallies into the global atomic
+     /// counters (`DRAWN` / `DISPATCHED`), called at list close, clear, and drop.
+@@ -6039,6 +6041,9 @@ impl State {
+         if kind == USER_ZERO {
+             return 0;
+         }
++        if kind == larp_shader::emit::USER_WINDOW_NIGHT {
++            return crate::WINDOW_NIGHT.load(std::sync::atomic::Ordering::Relaxed);
++        }
+         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
+         if kind == USER_QUAD_MASK {
+             return self.quad_bits;
+@@ -8604,6 +8609,10 @@ impl State {
+         if gather.before {
+             crate::barriers::sync_wait(list);
+         }
++        let window_cull = p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
++        if window_cull {
++            crate::barriers::prepare_window_cull(list);
++        }
+         crate::barriers::mark_dispatch(list, read_only, resource_free);
+         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
+             // More than the host runs in one dimension: in parts.
+@@ -8630,6 +8639,9 @@ impl State {
+             }
+             self.run_uber(list, Some(p), true, || unsafe { list.list.Dispatch(x, y, z) });
+         }
++        if window_cull {
++            crate::barriers::finish_window_cull(list);
++        }
+         if gather.after {
+             crate::barriers::sync_wait(list);
+         }
+@@ -14238,6 +14250,10 @@ impl State {
+         let recorded = self.record_before(list, kind == DISPATCH, || {
+             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
+         });
++        let window_cull = kind == DISPATCH && p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
++        if window_cull {
++            crate::barriers::prepare_window_cull(list);
++        }
+         list.mark_work();
+         let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
+             counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
+@@ -14307,6 +14323,9 @@ impl State {
+                 self.sent.forget(false, param);
+             }
+         }
++        if window_cull {
++            crate::barriers::finish_window_cull(list);
++        }
+         if gather.after {
+             crate::barriers::sync_wait(list);
+         }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fcb252e03666727e4a44fc8e78815aacd177b4a3..2403f7d90976405d0e2533e400f7de9e07528d0b 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -106,6 +106,22 @@ mod cullfirst;
+ pub mod descriptor;
+ pub mod device;
+ mod draw;
++
++// Shader ABI: low 17 bits identify the night, bits 17..23 carry the
++// fixed occupancy percentage and the high byte is the dusk blend.
++const WINDOW_OCCUPANCY: u32 = 15 << 17;
++static WINDOW_NIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WINDOW_OCCUPANCY);
++
++pub fn set_window_night(night: u32) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let sample = (night & 0xff01_ffff) | WINDOW_OCCUPANCY;
++    if WINDOW_NIGHT.load(Relaxed) != sample {
++        let old = WINDOW_NIGHT.swap(sample, Relaxed);
++        if (old ^ sample) & 0x1ffff != 0 {
++            tracing::info!(night = sample & 0x1ffff, "night windows: updated occupancy");
++        }
++    }
++}
+ pub use draw::set_defer_heap_pass;
+ mod perf_flags;
+ pub use perf_flags::opt_fence_wait;
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 675cee5a194049a05d347bd7b3dfae31313c07ad..eeef892775918508e06f05e841ed2d00af393111 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -134,10 +134,11 @@ fn shader_hashed(
+             } else {
+                 (false, false)
+             };
++            let hash = full.to_hex()[..16].to_owned();
+             Arc::new(Shader {
+                 stage,
+-                hash: full.to_hex()[..16].to_owned(),
+-                cull: crate::cullfirst::of_container(stage, bytes),
++                cull: crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash),
++                hash,
+                 shadow: crate::cullfirst::shadow_container(bytes),
+                 flicker_foliage,
+                 flicker_transform,
+diff --git a/crates/larp-shader/build.rs b/crates/larp-shader/build.rs
+index c136a6889fa288ed1045dfd2a47ce316b608b20d..b29e44aa1dd15fcf9c42f4f82c64fd1c25a80d9c 100644
+--- a/crates/larp-shader/build.rs
++++ b/crates/larp-shader/build.rs
+@@ -99,6 +99,7 @@ const SCOPED_SOURCES: &[&str] = &[
+     "emit/sites/sun_shadows.rs",
+     "emit/sun_alpha.rs",
+     "emit/sun_rr.rs",
++    "emit/window_rooms.rs",
+ ];
+ 
+ const DATA_SOURCES: &[&str] = &[
+@@ -263,9 +264,8 @@ fn emit_translator_digest() {
+     out.push_str("#[doc = \"Digest of each scoped source ([`scoped_sources`]), fed only for the programs it can apply to.\"]\npub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[");
+     for &name in SCOPED_SOURCES {
+         let text = read_listed(&src, name);
+-        let digest = blake3::hash(&normalize::digest_input(
+-            normalize::SCOPED_DOMAIN,
+-            [(name, text.as_str())],
++        let digest = blake3::hash(&normalize::scoped_input(
++            name, &text, core.iter().map(|(n, t)| (*n, t.as_str())),
+         ));
+         write!(out, "({name:?}, {}),", byte_array(digest.as_bytes())).unwrap();
+     }
+diff --git a/crates/larp-shader/build_normalize.rs b/crates/larp-shader/build_normalize.rs
+index 61301100f6e8ebb06c409e83139d3488318e0c42..a464a0c0a3b8277cc78ce81e90d5a31d592cbc00 100644
+--- a/crates/larp-shader/build_normalize.rs
++++ b/crates/larp-shader/build_normalize.rs
+@@ -369,6 +369,49 @@ pub fn normalized_without_tracing(text: &str) -> Vec<u8> {
+     encode_tokens(without_tracing(code_tokens(text)))
+ }
+ 
++// Shared translator sources contain a few window-only hooks. Partition the
++// hooks into the same cache dependency as their module. Changes outside the
++// delimiters still invalidate the whole translator.
++fn split_windows(text: &str) -> (String, String) {
++    let (mut shared, mut windows) = (String::new(), String::new());
++    let mut inside = false;
++    for line in text.lines() {
++        match line.trim() {
++            "// BEGIN window shader scope" => {
++                assert!(!inside, "nested window scope");
++                inside = true;
++            }
++            "// END window shader scope" => {
++                assert!(inside, "unmatched window scope");
++                inside = false;
++            }
++            _ => {
++                let out = if inside { &mut windows } else { &mut shared };
++                out.push_str(line);
++                out.push('\n');
++            }
++        }
++    }
++    assert!(!inside, "unterminated window scope");
++    (shared, windows)
++}
++
++pub fn scoped_input<'a>(
++    name: &str, text: &str, core: impl IntoIterator<Item = (&'a str, &'a str)>,
++) -> Vec<u8> {
++    let mut out = digest_input(SCOPED_DOMAIN, [(name, text)]);
++    if name == "emit/window_rooms.rs" {
++        for (path, source) in core {
++            let (_, hooks) = split_windows(source);
++            if !hooks.is_empty() {
++                push(&mut out, path.as_bytes());
++                push(&mut out, &normalized(&hooks));
++            }
++        }
++    }
++    out
++}
++
+ pub fn digest_input<'a>(
+     domain: &[u8],
+     files: impl IntoIterator<Item = (&'a str, &'a str)>,
+@@ -377,7 +420,11 @@ pub fn digest_input<'a>(
+     push(&mut out, domain);
+     for (path, text) in files {
+         push(&mut out, path.as_bytes());
+-        push(&mut out, &normalized(text));
++        if domain == TRANSLATOR_DOMAIN && text.contains("// BEGIN window shader scope") {
++            push(&mut out, &normalized(&split_windows(text).0));
++        } else {
++            push(&mut out, &normalized(text));
++        }
+     }
+     out
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index a19654b3f33d84b46e5a654127f9a922c95c79a5..cf7e732ffd40cba174fdcdb70455c0840971cc35 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -1340,6 +1340,12 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
+         }
+     });
+     any |= feed_scoped(&scoped_gates(program.as_ref(), features, h, sited), &mut f);
++    // BEGIN window shader scope
++    // This extension only ever runs on exact container hashes, including at sited programs.
++    if super::lower::window_rooms::affected(h) {
++        any |= feed_scoped(&[("emit/window_rooms.rs", true)], &mut f);
++    }
++    // END window shader scope
+     any |= feed_override(tune_table::override_for(h), &mut f);
+     if let Some(tag) = super::hdr_join::cache_tag(h) {
+         f.u64(tag);
+@@ -2191,7 +2197,8 @@ mod scoped_cache_tests {
+     #[test]
+     fn scoped_gates_cover_every_scoped_source_and_open_all_when_unsure() {
+         let names: Vec<&str> = scoped_gates(None, Features::default(), 0, false).iter().map(|g| g.0).collect();
+-        assert_eq!(names, crate::scoped_sources());
++        assert_eq!(names, &crate::scoped_sources()[..names.len()]);
++        assert_eq!(&crate::scoped_sources()[names.len()..], &["emit/window_rooms.rs"]);
+         let conservative = |gates: &[(&str, bool)]| {
+             for &(name, open) in gates {
+                 assert_eq!(open, !name.ends_with("/rr_raw.rs"), "{name}");
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index c68eb751fe623684cbb83ca1a3cba36e585a3303..9e43e39ae6844cfe66773bc368fb9a801688f97b 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -24,6 +24,10 @@ use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
+ /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module.
+ #[path = "meshcounts.rs"]
+ mod meshcounts;
++// BEGIN window shader scope
++#[path = "window_rooms.rs"]
++pub(super) mod window_rooms;
++// END window shader scope
+ /// The banks of exchange dwords and the exchanges made together, a child module likewise.
+ #[path = "exchanges.rs"]
+ mod exchanges;
+@@ -899,6 +903,9 @@ struct Lower<'a> {
+     /// DXIL block per IR block (unreachable: none).
+     block: Vec<Option<usize>>,
+     cur: usize,
++    // BEGIN window shader scope
++    window_gains: Option<(usize, [V; 3])>,
++    // END window shader scope
+     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
+     /// or of the structurisation's table ([`Self::lowered`]).
+     bools: HashMap<(usize, bool, Bool), V>,
+@@ -6332,6 +6339,9 @@ impl<'a> Lower<'a> {
+             floats: FxHashMap::default(),
+             block: vec![None; p.blocks.len()],
+             cur: 0,
++            // BEGIN window shader scope
++            window_gains: None,
++            // END window shader scope
+             bools: HashMap::default(),
+             reordered: Reordered::new(&x.st.bools),
+             lane_bits: FxHashMap::default(),
+@@ -10643,6 +10653,28 @@ impl<'a> Lower<'a> {
+         if v.clamp {
+             f = self.unary(7, f);
+         }
++        // BEGIN window shader scope
++        // CS_DistanceWindowEmissivesCulling partitions window volumes using
++        // four depth-pyramid samples. In the distance that test can drop an
++        // entire visible facade. Use the far plane for finite depths on both
++        // paths, including the complementary list, so the two stay disjoint.
++        // Leave the frustum, clip positions and raster depth test intact.
++        if matches!(inst.machine.offset, 0xd00 | 0xe74)
++            && super::by_hash::current_hash() == window_rooms::WINDOW_CULL
++        {
++            let zero = self.s.m.f32(0.0f32.to_bits());
++            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
++        }
++        // A cheap offset filter before checking the exact window program hashes.
++        if matches!(inst.machine.offset,
++            0x3b64 | 0x3b50 | 0x3b94 |
++            0x48bc | 0x486c | 0x48cc | 0x5874 | 0x5848 | 0x58ac |
++            0x6f0 | 0x6f4 | 0x6f8 | 0x718 | 0x71c | 0x720
++        ) {
++            f = self.window_emission(f, inst.machine.offset)?;
++        }
++        // END window shader scope
++
+         let Some(Operand::Vector { reg, .. }) = v.dst else {
+             return Err("a float result outside a VGPR");
+         };
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 83c2a051353f685c9805ca29b132e25cbc9c2150..ea31ea759ff76dbd6f8711325cf38fe7b875bc33 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -170,6 +170,9 @@ pub use shader::{
+     FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, MAX_FLAT_TABLES_COMPUTE, MAX_FLAT_TABLES_GRAPHICS,
+     MAX_STATIC_SRVS, MAX_STATIC_SRVS_CS, MAX_STATIC_SRVS_MAX, MAX_STATIC_SRVS_PS, MAX_STATIC_UAVS,
+     PROMO_CBV_MAX_BYTES, PROMO_CBV_SPACE, PromoCbv, STATIC_VIEW_SPACE, StaticView,
++    // BEGIN window shader scope
++    USER_WINDOW_NIGHT,
++    // END window shader scope
+     TABLE_SLOT_MASK, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, stage_max_promo,
+     stage_max_static_srvs,
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 302b0221c8722d6cfb088fa08dbbfbd497059bad..d56769e161898efb572da46daec0d0645b8772d5 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -359,6 +359,10 @@ pub const USER_ZERO: u32 = 0x10a;
+ pub const USER_PROMO_DELTAS: u32 = 0x10b;
+ /// `RootType::Other` code of the user-data words carrying packed 12-bit `space2` row deltas, two per word.
+ pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
++// BEGIN window shader scope
++/// Window lighting. Bits 0..16 hold the night, 17..23 the percentage, 24..31 the distant blend.
++pub const USER_WINDOW_NIGHT: u32 = 0x10d;
++// END window shader scope
+ 
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+diff --git a/crates/larp-shader/src/emit/window_rooms.rs b/crates/larp-shader/src/emit/window_rooms.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a5fbc51e0c7b9c4df66ff7237a33aaf79dcacb2
+--- /dev/null
++++ b/crates/larp-shader/src/emit/window_rooms.rs
+@@ -0,0 +1,325 @@
++//! Shared room lighting for detailed interiors and distant window volumes.
++//! Keep the shader's own per-channel lighting, glass, time fade and texture detail.
++use super::super::shader::USER_WINDOW_NIGHT;
++use super::{Bin, Cast, Lower, Reg, RootType, V, Why, pred};
++
++// These layouts belong to the exact Series X pixel programs below. Each
++// anchor describes the in-plane UV correction, negative camera origin and raw surface position
++// as (instruction offset, vector register) pairs in world X, Y, Z order.
++struct Interior {
++    rgb: [usize; 3],
++    anchors: [[(usize, u8); 3]; 3],
++}
++
++// Single-layer interiors (including Chariot) carry position in attr5.
++// attr7 in this variant is a basis vector used by the UV correction.
++const SINGLE: Interior = Interior {
++    rgb: [0x3b64, 0x3b50, 0x3b94],
++    anchors: [
++        [(0x166c, 77), (0x2d8, 56), (0x290, 54)],
++        [(0x1674, 84), (0x2dc, 57), (0x294, 55)],
++        [(0x167c, 86), (0x2e0, 58), (0x298, 47)],
++    ],
++};
++const STANDARD: Interior = Interior {
++    rgb: [0x48bc, 0x486c, 0x48cc],
++    anchors: [
++        [(0x1824, 110), (0x1410, 80), (0x300, 17)],
++        [(0x182c, 109), (0x140c, 81), (0x304, 18)],
++        [(0x1834, 112), (0x1404, 82), (0x308, 76)],
++    ],
++};
++const PXM: Interior = Interior {
++    rgb: [0x5874, 0x5848, 0x58ac],
++    anchors: [
++        [(0x26d8, 110), (0x22c0, 56), (0x1fc, 11)],
++        [(0x26ec, 113), (0x22bc, 57), (0x1a8, 12)],
++        [(0x26f4, 115), (0x22b4, 58), (0x224, 51)],
++    ],
++};
++
++#[derive(Clone, Copy)]
++enum Pass {
++    Detail(&'static Interior),
++    Distant([(usize, u8); 3]),
++}
++
++pub(super) const WINDOW_CULL: u64 = 0xa1f6_cdf8_8749_60a9;
++
++fn window_pass(hash: u64) -> Option<Pass> {
++    match hash {
++        0x2dee_c721_a63f_e8a5 => Some(Pass::Detail(&SINGLE)),
++        0x7bde_fdfd_e461_f6e3 => Some(Pass::Detail(&STANDARD)),
++        0xee41_ebc3_eb3f_bbdc => Some(Pass::Detail(&PXM)),
++        0x8174_9e9d_e9a4_8b7b => Some(Pass::Distant([(0x13c, 16), (0x144, 15), (0x174, 19)])),
++        0x5661_fc67_ffee_fd94 => Some(Pass::Distant([(0x130, 4), (0x138, 2), (0x164, 2)])),
++        _ => None,
++    }
++}
++
++pub(in crate::emit) fn affected(hash: u64) -> bool {
++    hash == WINDOW_CULL || window_pass(hash).is_some()
++}
++
++impl Lower<'_> {
++    fn window_cell(&mut self, p: V, scale: f32) -> V {
++        let scale = self.s.m.f32(scale.to_bits());
++        let scaled = self.s.m.bin(self.cur, Bin::Mul, p, scale);
++        let floor = self.unary(27, scaled);
++        self.s.m.cast(self.cur, Cast::FpToSi, floor, self.s.t.i32)
++    }
++
++    fn window_mix(&mut self, key: V, value: V, stride: u32) -> V {
++        let stride = self.s.m.i32(stride);
++        let part = self.s.m.bin(self.cur, Bin::Mul, value, stride);
++        self.s.m.bin(self.cur, Bin::Add, key, part)
++    }
++
++    fn window_noise(&mut self, key: V, salt: u32) -> V {
++        let bias = self.s.m.i32(salt);
++        let v = self.window_mix(bias, key, 747796405);
++        let n = self.s.m.i32(16);
++        let q = self.s.m.bin(self.cur, Bin::LShr, v, n);
++        let v = self.s.m.bin(self.cur, Bin::Xor, v, q);
++        let m = self.s.m.i32(277803737);
++        self.s.m.bin(self.cur, Bin::Mul, v, m)
++    }
++
++    fn window_below(&mut self, noise: V, fraction: f64) -> V {
++        let limit = self.s.m.i32((fraction * 4294967296.0) as u32);
++        self.s.m.cmp(self.cur, pred::IULT, noise, limit)
++    }
++
++    fn window_pick(&mut self, condition: V, a: f32, b: f32) -> V {
++        let a = self.s.m.f32(a.to_bits());
++        let b = self.s.m.f32(b.to_bits());
++        self.s.m.select(self.cur, condition, a, b)
++    }
++
++    pub(super) fn window_emission(&mut self, f: V, offset: usize) -> Result<V, Why> {
++        let Some(pass) = window_pass(super::super::by_hash::current_hash()) else { return Ok(f) };
++        // Both distant programs have a palette path and an inline colour path.
++        // Intercept the RGB products before their own distance and fog attenuation.
++        let ch = match pass {
++            Pass::Detail(layout) => layout.rgb.iter().position(|&at| at == offset),
++            Pass::Distant(_) => match offset {
++                0x6f0 | 0x718 => Some(0),
++                0x6f4 | 0x71c => Some(1),
++                0x6f8 | 0x720 => Some(2),
++                _ => None,
++            },
++        };
++        let Some(ch) = ch else { return Ok(f) };
++        let state = self.host_word(RootType::Other(USER_WINDOW_NIGHT), 0, 0);
++        // Keep SSA values in their defining block, including on the two
++        // alternative distant colour paths.
++        let gains = match self.window_gains {
++            Some((block, gains)) if block == self.cur => gains,
++            _ => {
++                let center = self.window_center(pass)?;
++                let mask = self.s.m.i32(0x1ffff);
++                let night = self.s.m.bin(self.cur, Bin::And, state, mask);
++                let shift = self.s.m.i32(17);
++                let upper = self.s.m.bin(self.cur, Bin::LShr, state, shift);
++                let mask = self.s.m.i32(0x7f);
++                let percent = self.s.m.bin(self.cur, Bin::And, upper, mask);
++                let gains = self.emit_window_gains(center, night, percent);
++                self.window_gains = Some((self.cur, gains));
++                gains
++            }
++        };
++        match pass {
++            Pass::Detail(_) => Ok(self.s.m.bin(self.cur, Bin::Mul, f, gains[ch])),
++            Pass::Distant(_) => {
++                let shift = self.s.m.i32(24);
++                let fade = self.s.m.bin(self.cur, Bin::LShr, state, shift);
++                let fade = self.s.m.cast(self.cur, Cast::UiToFp, fade, self.s.t.f32);
++                let unit = self.s.m.f32((1.0f32 / 255.0).to_bits());
++                let weight = self.s.m.bin(self.cur, Bin::Mul, fade, unit);
++                // A palette entry describes colour, not occupancy. Forcing
++                // entry 41 on here creates solid columns only in the far pass.
++                let delta = self.s.m.bin(self.cur, Bin::Sub, gains[ch], f);
++                let change = self.s.m.bin(self.cur, Bin::Mul, delta, weight);
++                Ok(self.s.m.bin(self.cur, Bin::Add, f, change))
++            }
++        }
++    }
++
++    fn window_center(&mut self, pass: Pass) -> Result<[V; 3], Why> {
++        let mut center = [self.s.m.f32(0); 3];
++        let program = self.x.p;
++        let instruction = |at| {
++            program
++                .blocks
++                .iter()
++                .flat_map(|b| &b.insts)
++                .find(|i| i.machine.offset == at)
++                .ok_or("missing window instruction")
++        };
++        match pass {
++            Pass::Distant(coords) => {
++                // In the vertex programs the volume starts at O and extends
++                // along -U and -V. The depth estimate uses -(O + (U+V)/2).
++                // Reflect it about O to get O - (U+V)/2, before screen-size
++                // expansion, camera transforms or the per-vertex corner choice.
++                for (k, (at, reg)) in coords.into_iter().enumerate() {
++                    let inst = instruction(at)?;
++                    let neg = inst.write(Reg::V(reg)).ok_or("missing projected window")?;
++                    let origin = inst
++                        .read(Reg::V(20 + k as u8))
++                        .ok_or("missing window corner")?;
++                    let origin = self.float_of(origin)?;
++                    let neg = self.float_of(neg)?;
++                    let delta = self.s.m.bin(self.cur, Bin::Add, origin, neg);
++                    center[k] = self.s.m.bin(self.cur, Bin::Add, origin, delta);
++                }
++            }
++            Pass::Detail(layout) => {
++                // Use the surface position and the in-plane UV correction.
++                // Exclude the view vector introduced by refraction and the
++                // offset behind the glass used for interior parallax.
++                for (k, [(at, reg), (origin, scalar), (attr, attr_reg)]) in
++                    layout.anchors.into_iter().enumerate()
++                {
++                    let cam = instruction(origin)?
++                        .read(Reg::S(scalar))
++                        .ok_or("missing window origin")?;
++                    let relative = instruction(attr)?
++                        .write(Reg::V(attr_reg))
++                        .ok_or("missing window position")?;
++                    let uv = instruction(at)?
++                        .write(Reg::V(reg))
++                        .ok_or("missing window UV offset")?;
++                    let cam = self.float_of(cam)?;
++                    let relative = self.float_of(relative)?;
++                    let uv = self.float_of(uv)?;
++                    let surface = self.s.m.bin(self.cur, Bin::Sub, relative, cam);
++                    center[k] = self.s.m.bin(self.cur, Bin::Add, surface, uv);
++                }
++            }
++        }
++        Ok(center)
++    }
++
++    // Use the same horizontal room anchor in both interior and distant
++    // passes. A stairwell spans floors and never changes tenants at midnight.
++    // Palette indices alone cannot distinguish it from neighbouring rooms.
++    fn stairwell(&mut self, x: V, y: V) -> V {
++        // Six-metre bays centred on X multiples of six. The measured pairs
++        // (-424.25, -784.25) / (-426.5, -785.75) land in one bay, and
++        // the two shafts around (-600, 82) and (-600, 92) stay separate.
++        let half = self.s.m.f32(3.0_f32.to_bits());
++        let x = self.s.m.bin(self.cur, Bin::Add, x, half);
++        let x = self.window_cell(x, 1.0 / 6.0);
++        let y = self.window_cell(y, 1.0 / 6.0);
++        let key = self.window_mix(x, y, 0x27d4_eb2d);
++        // Keep a small fraction of other vertical stacks on for shared
++        // areas. Only the measured shafts have explicit assignments.
++        let sample = self.window_noise(key, 0x5c12_9a73);
++        let mut fixed = self.window_below(sample, 0.012);
++        for (i, j) in [(-71_i32, -131_i32), (-100, 13), (-100, 15)] {
++            let bay = self
++                .s
++                .m
++                .i32((i as u32).wrapping_add((j as u32).wrapping_mul(0x27d4_eb2d)));
++            let hit = self.s.m.cmp(self.cur, pred::EQ, key, bay);
++            fixed = self.s.m.bin(self.cur, Bin::Or, fixed, hit);
++        }
++        fixed
++    }
++
++    fn emit_window_gains(&mut self, center: [V; 3], night: V, percent: V) -> [V; 3] {
++        let [x, y, z] = center;
++        // Use the room-box location for a stable facade palette. Neighbouring
++        // boxes share a base colour but can have different lamps and brightness.
++        let bx = self.window_cell(x, 1.0 / 120.0);
++        let by = self.window_cell(y, 1.0 / 184.0);
++        let block = self.window_mix(bx, by, 0x85eb_ca6b);
++        let profile = self.window_noise(block, 6157);
++        // Thresholds approximate facade families. Keep the two office palettes
++        // distinct from the warm, neutral and cool residential sections.
++        let cool = self.window_below(profile, 0.29);
++        let neutral = self.window_below(profile, 0.47);
++        let ice = self.window_below(profile, 0.13);
++        let teal = self.window_below(profile, 0.22);
++        let gold = self.window_below(profile, 0.635);
++        let glass_office = self.s.m.bin(self.cur, Bin::Xor, ice, teal);
++        let warm_office = self.s.m.bin(self.cur, Bin::Xor, neutral, gold);
++        let office = self.s.m.bin(self.cur, Bin::Or, glass_office, warm_office);
++
++        let cx = self.window_cell(x, 1.0 / 10.0);
++        let cy = self.window_cell(y, 1.0 / 10.0);
++        // The two meshes can disagree on the sill height by several tenths
++        // of a metre. Keep the 3.30 m storeys centered in matching bands
++        // instead of letting the old 3.57 m pitch drift through each row.
++        let datum = self.s.m.f32(0.30_f32.to_bits());
++        let height = self.s.m.bin(self.cur, Bin::Sub, z, datum);
++        let cz = self.window_cell(height, 1.0 / 3.30);
++        let column = self.window_mix(cx, cy, 0x27d4_eb2d);
++        let room = self.window_mix(column, cz, 0x1656_67b1);
++        // Stratify each vertical stack into eight equal probability bands.
++        // An odd stride visits each band once. This keeps whole stacks from
++        // going dark at the default without requiring lists or history buffers.
++        let group_mask = self.s.m.i32(!7u32);
++        let group = self.s.m.bin(self.cur, Bin::And, cz, group_mask);
++        let share = self.window_noise(column, 0xea83_931b);
++        let share = self.window_below(share, 0.68);
++        let row = self.s.m.bin(self.cur, Bin::And, office, share);
++        let key = self.s.m.select(self.cur, row, block, column);
++        let stack = self.window_mix(key, group, 0x1656_67b1);
++        let nightly = self.window_mix(stack, night, 0x9e37_79b9);
++        let seed = self.window_noise(nightly, 0xac56_4b05);
++        let rank = self.window_mix(seed, cz, 0x6000_0000);
++        let band_mask = self.s.m.i32(0xe000_0000);
++        let band = self.s.m.bin(self.cur, Bin::And, rank, band_mask);
++
++        // Independent room jitter inside the band. The slider changes only
++        // the cutoff, so raising it never extinguishes or recolours a room.
++        let nightly_room = self.window_mix(room, night, 0x9e37_79b9);
++        let jitter = self.window_noise(nightly_room, 0x75b3_26a1);
++        let tail_mask = self.s.m.i32(0x1fff_ffff);
++        let tail = self.s.m.bin(self.cur, Bin::And, jitter, tail_mask);
++        let rank = self.s.m.bin(self.cur, Bin::Or, band, tail);
++        let shift = self.s.m.i32(8);
++        let score = self.s.m.bin(self.cur, Bin::LShr, rank, shift);
++        let unit = self.s.m.i32(167_773); // ceil(2^24 / 100), inclusive at 100%
++        let limit = self.s.m.bin(self.cur, Bin::Mul, percent, unit);
++        let active = self.s.m.cmp(self.cur, pred::IULT, score, limit);
++
++        // Separate fixed lamp colour (high bits) and power (lower bits)
++        // from the date. Give offices more uniform lighting along a row.
++        let lamp = self.window_noise(room, 0xd1b5_4a35);
++        let varied = self.window_below(lamp, 0.245);
++        let occasional = self.window_below(lamp, 0.105);
++        let exception = self.s.m.select(self.cur, cool, occasional, varied);
++        let accent = self.window_below(lamp, 0.046);
++        let violet = self.window_below(lamp, 0.012);
++        let shift = self.s.m.i32(12);
++        let power = self.s.m.bin(self.cur, Bin::Shl, lamp, shift);
++        let dim = self.window_below(power, 0.38);
++        let subdued = self.window_below(power, 0.79);
++        let normal = self.window_pick(dim, 0.20, 0.51);
++        let high = self.s.m.f32(1.0_f32.to_bits());
++        let home_power = self.s.m.select(self.cur, subdued, normal, high);
++        let office_power = self.window_pick(dim, 0.50, 0.96);
++        let scale = self.s.m.select(self.cur, office, office_power, home_power);
++        let zero = self.s.m.f32(0);
++        let scale = self.s.m.select(self.cur, active, scale, zero);
++        let fixed = self.stairwell(x, y);
++        std::array::from_fn(|ch| {
++            let base = self.window_pick(neutral, [0.98, 0.96, 0.93][ch], [1.0, 0.60, 0.255][ch]);
++            let blue = self.s.m.f32([0.43_f32, 0.85, 1.0][ch].to_bits());
++            let primary = self.s.m.select(self.cur, cool, blue, base);
++            let variant = self.window_pick(neutral, [1.0, 0.79, 0.53][ch], [0.90, 0.97, 1.0][ch]);
++            let colour = self.s.m.select(self.cur, exception, variant, primary);
++            let tint = self.window_pick(violet, [0.91, 0.065, 1.0][ch], [0.105, 0.98, 0.77][ch]);
++            let home = self.s.m.select(self.cur, accent, tint, colour);
++            let work =
++                self.window_pick(glass_office, [0.70, 1.18, 1.06][ch], [1.0, 0.61, 0.24][ch]);
++            let colour = self.s.m.select(self.cur, office, work, home);
++            let room = self.s.m.bin(self.cur, Bin::Mul, colour, scale);
++            let shaft = self.s.m.f32([0.76_f32, 0.93, 0.93][ch].to_bits());
++            self.s.m.select(self.cur, fixed, shaft, room)
++        })
++    }
++}
+diff --git a/crates/larp-shader/tests/sources.rs b/crates/larp-shader/tests/sources.rs
+index 37014f72d9dae3760c2b9cc3eb346dbf681cadf4..b21bf8e8b1bed6713218294a3b6e269d4ce6cd48 100644
+--- a/crates/larp-shader/tests/sources.rs
++++ b/crates/larp-shader/tests/sources.rs
+@@ -181,7 +181,8 @@ fn translator_digests_match_the_normalized_sources_on_disk() {
+     let scoped: Vec<&str> = larp_shader::SCOPED_DIGESTS.iter().map(|(n, _)| *n).collect();
+     assert_eq!(scoped, larp_shader::scoped_sources());
+     for (name, digest) in larp_shader::SCOPED_DIGESTS {
+-        let input = normalize::digest_input(normalize::SCOPED_DOMAIN, [(*name, files[*name].as_str())]);
++        let core = larp_shader::sources().iter().map(|&n| (n, files[n].as_str()));
++        let input = normalize::scoped_input(name, &files[*name], core);
+         assert_eq!(blake3::hash(&input).as_bytes(), digest, "{name}");
+     }
+ }
+@@ -339,3 +340,27 @@ fn tracing_log_edits_leave_shader_cache_digest_unchanged() {
+         "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 2; }"
+     ));
+ }
++
++#[test]
++fn window_hooks_rekey_only_the_window_scope() {
++    fn keys(source: &str, module: &str) -> (Vec<u8>, Vec<u8>) {
++        let core = [("emit/lower.rs", source)];
++        (
++            normalize::digest_input(normalize::TRANSLATOR_DOMAIN, core),
++            normalize::scoped_input("emit/window_rooms.rs", module, core),
++        )
++    }
++    let source = "common();\n// BEGIN window shader scope\nwindow();\n// END window shader scope\n";
++    let (global, local) = keys(source, "fn window() {}");
++    let (plain, _) = keys("common();", "fn window() {}");
++    assert_eq!(global, plain);
++    let (same, edited) = keys(&source.replace("window()", "changed()"), "fn window() {}");
++    assert_eq!(global, same);
++    assert_ne!(local, edited);
++    let (same, edited) = keys(source, "fn window() { new_rule(); }");
++    assert_eq!(global, same);
++    assert_ne!(local, edited);
++    let (edited, same) = keys(&source.replace("common()", "other()"), "fn window() {}");
++    assert_ne!(global, edited);
++    assert_eq!(local, same);
++}
+diff --git a/launcher/apps/larp-launcher/Cargo.toml b/launcher/apps/larp-launcher/Cargo.toml
+index 899224e7b7580a139aa27c1d9bcf8bcb29177a39..8d7b7546028d1c3fdc7741d96a8f753d5d417da2 100644
+--- a/launcher/apps/larp-launcher/Cargo.toml
++++ b/launcher/apps/larp-launcher/Cargo.toml
+@@ -30,3 +30,11 @@ windows={version="0.62.2",features=["Wdk_System_SystemInformation","Wdk_System_S
+ 
+ [target.'cfg(unix)'.dependencies]
+ rustix={version="1",features=["fs"]}
++
++[features]
++night-lighting=[]
++
++[[bin]]
++name="night-lighting"
++path="src/night.rs"
++required-features=["night-lighting"]
+diff --git a/launcher/apps/larp-launcher/src/discover.rs b/launcher/apps/larp-launcher/src/discover.rs
+index d0f927ebc112f6c866424a3051da92c1eda211c0..d75b869e671cc6ae152e55ff1123b4780e21d9e9 100644
+--- a/launcher/apps/larp-launcher/src/discover.rs
++++ b/launcher/apps/larp-launcher/src/discover.rs
+@@ -186,7 +186,7 @@ pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
+ 
+ fn is_runtime_exe(name: &str) -> bool {
+     let lower = name.to_ascii_lowercase();
+-    lower.starts_with("larp")
++    lower.starts_with("larp") || lower == "night-lighting.exe"
+ }
+ 
+ fn is_target_exe(p: &Path) -> bool {
+@@ -364,7 +364,17 @@ fn hints(root: &Path) -> Vec<PathBuf> {
+             candidates.push(p);
+         }
+     }
+-    // 2. Legacy game-dir.txt in root or parent
++    for path in legacy_hints(root) {
++        if !candidates.contains(&path) {
++            candidates.push(path);
++        }
++    }
++    candidates
++}
++
++// Legacy game-dir.txt in root or parent, after the saved game path.
++pub(crate) fn legacy_hints(root: &Path) -> Vec<PathBuf> {
++    let mut candidates = vec![];
+     for base in [root, root.parent().unwrap_or(root)] {
+         if let Ok(b) = read(&base.join("game-dir.txt"), 65536)
+             && let Some(line) = b.split(|b| matches!(b, 10 | 13)).next()
+diff --git a/launcher/apps/larp-launcher/src/launch.rs b/launcher/apps/larp-launcher/src/launch.rs
+index 8d82a5cc3cfd8210a8557c4ca74079ba4f65ab4d..eed85b15164176944f6322a0acc0b46590e2af80 100644
+--- a/launcher/apps/larp-launcher/src/launch.rs
++++ b/launcher/apps/larp-launcher/src/launch.rs
+@@ -217,7 +217,7 @@ fn is_live_larp_pid(pid: u32, started_unix: u64) -> bool {
+ fn is_game_process(name: &std::ffi::OsStr) -> bool {
+     matches!(
+         name.to_string_lossy().to_ascii_lowercase().as_str(),
+-        "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp"
++        "larp.exe" | "larp-znver5.exe" | "larp-night.exe" | "larp-night-znver5.exe" | "larp-alderlake.exe" | "larp"
+     )
+ }
+ 
+@@ -1899,3 +1899,7 @@ fn clean_launch_and_reshade_vise_env_plumbing() -> Result<()> {
+     assert!(!clean_plan.vars.contains_key("VISE_MENU_OVERLAY"));
+     Ok(())
+ }
++
++#[cfg(feature = "night-lighting")]
++#[path = "night_plan.rs"]
++pub mod night;
+diff --git a/launcher/apps/larp-launcher/src/night.rs b/launcher/apps/larp-launcher/src/night.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..961de7b4883a50cb16c96754463a76716525dfd0
+--- /dev/null
++++ b/launcher/apps/larp-launcher/src/night.rs
+@@ -0,0 +1,14 @@
++use anyhow::{Context, Result, bail};
++use larp_launcher::launch;
++use std::env;
++
++fn main() -> Result<()> {
++    let path = env::current_exe()?;
++    let root = path.parent().context("missing installation directory")?;
++    let check = match env::args().nth(1).as_deref() {
++        Some("--check") => true,
++        Some("--play") => false,
++        _ => bail!("expected --check or --play"),
++    };
++    std::process::exit(launch::night::run(root, check)?);
++}
+diff --git a/launcher/apps/larp-launcher/src/night_plan.rs b/launcher/apps/larp-launcher/src/night_plan.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49ad0c23844ba30a3b4237a483c3c65cde9e6ef2
+--- /dev/null
++++ b/launcher/apps/larp-launcher/src/night_plan.rs
+@@ -0,0 +1,342 @@
++//! LMB 0.8.1 package adapter. Never migrate, quarantine or save launcher state.
++use super::*;
++use sha2::{Digest, Sha256};
++use std::io::Write;
++
++const VERSION: &str = "0.8.1";
++const ENGINE: &str = "engine_commit=ec5b73abe2899ad708eef8b95baaf36c93896a8f";
++
++const SELECT_GAME: &str = "Open larp-launcher.exe, choose Change game or Choose game, select the folder containing game_scarlett_master.exe, then save and close LMB.";
++
++fn resolve_title(
++    root: &Path,
++    saved: &str,
++    steam: &[PathBuf],
++    xbox: &[PathBuf],
++) -> Result<(PathBuf, &'static str)> {
++    if let Some(exe) = discover::resolve_executable(Path::new(saved.trim())) {
++        return Ok((exe, "lmb.toml"));
++    }
++    for hint in discover::legacy_hints(root) {
++        if let Some(exe) = discover::resolve_executable(&hint) {
++            return Ok((exe, "game-dir.txt"));
++        }
++    }
++
++    // Stock discovery also lists unrelated GDK games. Only auto-select the
++    // supported title, and do not guess between multiple installations.
++    let mut dirs = discover::auto_discover_titles(root, steam, xbox);
++    // LMB may be installed directly inside the game directory.
++    if let Some(parent) = root.parent()
++        && parent.join("MicrosoftGame.config").is_file()
++    {
++        dirs.push(parent.to_path_buf());
++    }
++    let mut found = None;
++    for dir in dirs {
++        if let Some(exe) = discover::resolve_executable(&dir)
++            && exe
++                .file_name()
++                .is_some_and(|n| n.eq_ignore_ascii_case("game_scarlett_master.exe"))
++        {
++            let exe = resolved_root(&exe)?;
++            ensure!(
++                found.as_ref().is_none_or(|first| first == &exe),
++                "Multiple game installations found. {SELECT_GAME}"
++            );
++            found = Some(exe);
++        }
++    }
++    Ok((
++        found.with_context(|| format!("Game executable not found. {SELECT_GAME}"))?,
++        "auto-detected",
++    ))
++}
++
++pub fn run(root: &Path, check: bool) -> Result<i32> {
++    let root = resolved_root(root)?;
++    let root = root.as_path();
++    let version = discover::read_version_manifest(root)?;
++    let build = fs::read_to_string(inside(root, Path::new("bin/BUILD.txt"))?)?;
++    ensure!(
++        version.version == VERSION
++            && version.cache_epoch.as_deref() == Some("v080-a")
++            && version.config_schema == Some(1)
++            && build.lines().any(|l| l == ENGINE),
++        "Use this package only with LMB 0.8.1"
++    );
++    ensure!(
++        !root.join("settings-backup/pending.json").try_exists()?,
++        "Finish settings recovery in the LMB launcher first"
++    );
++    #[cfg(windows)]
++    let _mutex = win::mutex()?;
++    let _lock = if check {
++        None
++    } else {
++        Some(lock(root, ".launcher-start.lock").context("Another launch or save is in progress")?)
++    };
++    if !check {
++        ensure_idle(root)?;
++    }
++    let raw = read(&inside(root, Path::new("lmb.toml"))?, 4 * 1024 * 1024)
++        .context("Save your settings in LMB first")?;
++    let doc = store::parse_lmb(std::str::from_utf8(&raw)?)?;
++    let cfg = LmbConfig::from_document(doc);
++    ensure!(
++        cfg.meta.setup_done && cfg.meta.schema_version == 1,
++        "Finish setup in the LMB launcher first"
++    );
++    let (title, source) = resolve_title(
++        root,
++        &cfg.meta.game_dir,
++        &discover::steam_roots(),
++        &discover::xbox_roots(),
++    )?;
++    println!(
++        "Night Lighting 0.8.1 | Game ({source}) = {}",
++        title.display()
++    );
++    let cpu = cfg.overrides.get("LARP_CPU_VARIANT").map(String::as_str);
++    let zen = discover::zen();
++    let (_, variant) =
++        discover::resolve_cpu_variant_choice(cpu, zen.then_some("znver5"), zen, false, false);
++    let (leaf, expected) = if variant == "znver5" {
++        ("bin/larp-night-znver5.exe", env!("NIGHT_ZEN_SHA256"))
++    } else {
++        ("bin/larp-night.exe", env!("NIGHT_V3_SHA256"))
++    };
++    let exe = inside(root, Path::new(leaf))?;
++    let mut options = fs::OpenOptions::new();
++    options.read(true);
++    #[cfg(windows)]
++    {
++        use std::os::windows::fs::OpenOptionsExt;
++        options.share_mode(1);
++    }
++    let mut file = options
++        .open(&exe)
++        .context("Missing Night Lighting engine")?;
++    let mut sha = Sha256::new();
++    std::io::copy(&mut file, &mut sha)?;
++    ensure!(
++        format!("{:x}", sha.finalize()) == expected,
++        "Extract the complete matching Night Lighting package"
++    );
++    let host = frontier::Host::probe(
++        root,
++        cfg.effective_console() == "series-s",
++        discover::hardware(),
++    );
++    // Keep the stock LMB 0.8.1 launch environment. The engine resolves
++    // match_monitor and owns XeSS FG unless the user explicitly overrides them.
++    let (mut vars, warnings) = frontier::v07_env(root, &cfg, &host)?;
++    vars.entry("LARP_LIGHTING_3WAY_SYNC".into())
++        .or_insert_with(|| "past46".into());
++    let inventory = mods::inventory::scan(root, &cfg, host.local.as_deref());
++    if cfg.mods.clean_launch {
++        vars.insert("LARP_NO_MODS".into(), "1".into());
++        vars.insert("VISE_XINPUT_NO_BOOTSTRAP".into(), "1".into());
++        vars.insert("VISE_DISABLE_BOOTSTRAP".into(), "1".into());
++        ensure!(
++            !inventory.has_reshade,
++            "Use stock Clean Launch for sessions that need proxy DLLs moved."
++        );
++    } else if inventory.has_reshade && inventory.vise_active() {
++        vars.entry("VISE_MENU_OVERLAY".into())
++            .or_insert_with(|| "dx12".into());
++    }
++    let mut args = args_v07(root, &title, &cfg)?;
++    println!(
++        "LMB {VERSION} Night Lighting | {variant} | {} | {}",
++        cfg.effective_console(),
++        cfg.display.resolution
++    );
++    let pipeline = frontier::effective_pipeline(root, &cfg, &host.gpu);
++    println!(
++        "lmb.toml | monitor={} | pacing={} | upscaler={} | frame generation={} -> {}",
++        cfg.display.monitor,
++        cfg.display.frame_pacing,
++        cfg.graphics.upscaler,
++        pipeline.frame_gen.requested,
++        pipeline.frame_gen.effective,
++    );
++    for name in [
++        "LARP_RESOLUTION",
++        "LARP_XESS_FG",
++        "LARP_FRAME_PACING",
++        "LARP_FRAME_RATE",
++        "LARP_NO_TEARING",
++        "LARP_CACHE_DIR",
++        "LARP_DATA_DIR",
++        "LARP_FRAME_GENERATOR",
++        "LARP_FRAME_GENERATION",
++        "LARP_LIGHTING_SPLIT",
++        "LARP_LIGHTING_3WAY_SYNC",
++    ] {
++        if let Some(value) = vars.get(name) {
++            println!("{name} = {value}");
++        }
++    }
++    if cfg.meta.cache_epoch != "v080-a" {
++        eprintln!("Run the 0.8.1 launcher first to finish settings and cache migration.");
++        ensure!(check, "LMB 0.8.1 setup incomplete");
++    }
++    if !cfg.graphics.weather_fix || vars.get("LARP_WEATHER_FIX").is_some_and(|s| s == "0") {
++        eprintln!("Enable Weather Fix for the clock and globe lights.");
++    }
++    for message in warnings {
++        eprintln!("{message}");
++    }
++    println!("0.8.1 engine ec5b73a. F10 edits last this session only.");
++    if check {
++        return Ok(0);
++    }
++    // Leave migration to stock LMB. Hold its managed cache lock through child.wait().
++    let slot = frontier::LaunchSlot::of(root, &cfg, host.local.as_deref(), None);
++    let _slot = claim_cache_slot(root, slot)?;
++
++    // Keep the original settings intact, including on an interrupted launch.
++    let mut config = tempfile::Builder::new()
++        .prefix("night-session-")
++        .suffix(".toml")
++        .tempfile_in(root)?;
++    config.write_all(&raw)?;
++    let session = config.into_temp_path();
++    let log_dir = inside(root, Path::new("logs"))?;
++    fs::create_dir_all(&log_dir)?;
++    let progress = log_dir.join("night-prewarm-progress.json");
++    clean(&progress)?;
++    for (flag, path) in [
++        ("--config", session.as_ref() as &Path),
++        ("--progress-file", progress.as_path()),
++    ] {
++        let index = args
++            .iter()
++            .position(|a| a == flag)
++            .context("missing launch flag")?;
++        *args.get_mut(index + 1).context("missing launch argument")? =
++            path.to_str().context("launch path")?.to_owned();
++    }
++    let logs = |name| -> Result<_> {
++        let path = log_dir.join(name);
++        clean(&path)?;
++        Ok(fs::File::create(path)?)
++    };
++    let files = (logs("night-lighting.log")?, logs("night-lighting.log.err")?);
++    let mut child = spawn(root, &exe, &args, &vars, &cfg.overrides, files)?;
++    child.wait()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn title(dir: &Path, name: &str) -> Result<PathBuf> {
++        fs::create_dir_all(dir)?;
++        let exe = dir.join(name);
++        fs::write(&exe, [])?;
++        fs::write(
++            dir.join("MicrosoftGame.config"),
++            format!(r#"<Game><ExecutableList><Executable Name="{name}"/></ExecutableList></Game>"#),
++        )?;
++        resolved_root(&exe)
++    }
++
++    #[test]
++    fn saved_and_legacy_paths_win_over_discovery() -> Result<()> {
++        let d = tempfile::tempdir()?;
++        let root = d.path().join("launcher");
++        fs::create_dir(&root)?;
++        let sibling = title(&d.path().join("game"), "game_scarlett_master.exe")?;
++        let saved = title(&d.path().join("saved"), "saved.exe")?;
++        let legacy = title(&d.path().join("legacy"), "legacy.exe")?;
++        fs::write(d.path().join("game-dir.txt"), legacy.to_str().unwrap())?;
++        for hint in [saved.as_path(), saved.parent().unwrap()] {
++            assert_eq!(
++                resolve_title(&root, hint.to_str().unwrap(), &[], &[])?,
++                (saved.clone(), "lmb.toml")
++            );
++        }
++        assert_eq!(
++            resolve_title(&root, "", &[], &[])?,
++            (legacy, "game-dir.txt")
++        );
++        fs::write(root.join("game-dir.txt"), sibling.to_str().unwrap())?;
++        assert_eq!(
++            resolve_title(&root, "", &[], &[])?,
++            (sibling, "game-dir.txt")
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn sibling_game_recovers_missing_or_stale_path_without_selecting_helper() -> Result<()> {
++        let d = tempfile::tempdir()?;
++        let parent = d.path().join("Giochi Installati/Grand Theft Auto VI");
++        let root = parent.join("LarpMoreBetter-0.8.1");
++        fs::create_dir_all(&root)?;
++        let helper = root.join("night-lighting.exe");
++        fs::write(&helper, [])?;
++        fs::write(root.join("larp-launcher.exe"), [])?;
++        let game = title(&parent.join("game"), "game_scarlett_master.exe")?;
++        let stale = parent.join("old game");
++        for saved in [
++            "",
++            "  ",
++            "../game",
++            stale.to_str().unwrap(),
++            root.to_str().unwrap(),
++            helper.to_str().unwrap(),
++        ] {
++            assert_eq!(
++                resolve_title(&root, saved, &[], &[])?,
++                (game.clone(), "auto-detected")
++            );
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn auto_selection_rejects_unrelated_or_ambiguous_titles() -> Result<()> {
++        let d = tempfile::tempdir()?;
++        let root = d.path().join("launcher");
++        fs::create_dir(&root)?;
++        title(&d.path().join("other"), "unrelated.exe")?;
++        assert!(
++            resolve_title(&root, "", &[], &[])
++                .unwrap_err()
++                .to_string()
++                .contains("Change game")
++        );
++        let xbox = [d.path().join("library/xbox")];
++        let first = title(&xbox[0].join("first/Content"), "game_scarlett_master.exe")?;
++        assert_eq!(resolve_title(&root, "", &[], &xbox)?.0, first);
++        let steam = [d.path().join("library/steam")];
++        title(
++            &steam[0].join("steamapps/common/second"),
++            "game_scarlett_master.exe",
++        )?;
++        assert!(
++            resolve_title(&root, "", &steam, &xbox)
++                .unwrap_err()
++                .to_string()
++                .contains("Multiple")
++        );
++        assert_eq!(
++            resolve_title(&root, first.to_str().unwrap(), &steam, &xbox)?.0,
++            first
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn nested_launcher_uses_parent_game() -> Result<()> {
++        let d = tempfile::tempdir()?;
++        let root = d.path().join("LMB");
++        fs::create_dir(&root)?;
++        let game = title(d.path(), "GAME_SCARLETT_MASTER.EXE")?;
++        assert_eq!(resolve_title(&root, "", &[], &[])?.0, game);
++        Ok(())
++    }
++}
+diff --git a/launcher/apps/larp-launcher/src/store.rs b/launcher/apps/larp-launcher/src/store.rs
+index 9f2bef4b24f0af049878625d89bf20f6e3a137f0..c04ca71d04d95dd51ec0a8a6fc8b0fcb35622a5f 100644
+--- a/launcher/apps/larp-launcher/src/store.rs
++++ b/launcher/apps/larp-launcher/src/store.rs
+@@ -106,7 +106,7 @@ fn validate_payload(path: &str, bytes: &[u8]) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn parse_lmb(text: &str) -> Result<LmbDoc> {
++pub(crate) fn parse_lmb(text: &str) -> Result<LmbDoc> {
+     let (doc, issues) = LmbDoc::parse_with_issues(text);
+     if let Some(issue) = issues
+         .iter()
