@@ -512,16 +512,22 @@ jobs:
           ])
 
           # 6. layers.rs: match Nerr 7.1 — preserve bright (>= 48.0) and filled pixels on water/glass
-          patch_file("crates/larp-gpu/src/rrraw/layers.rs", [
-              (
-                  "    if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;",
-                  "    if (word == 0xffffffffu || filled) return;",
-              ),
-              (
-                  "    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;",
-                  "    if (!all(isfinite(color)) || any(color < 0.0) || any(color >= 48.0)) return;",
-              ),
-          ])
+          import re
+          p_layers = Path("crates/larp-gpu/src/rrraw/layers.rs")
+          txt = p_layers.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in txt else "\n"
+          norm = txt.replace("\r\n", "\n")
+          old_fill = "    if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;"
+          new_fill = "    if (word == 0xffffffffu || filled) return;"
+          assert old_fill in norm, "Filled guard not found in layers.rs"
+          norm = norm.replace(old_fill, new_fill, 1)
+          m = re.search(r"(    float3 color = samples\[id\.xy\]\.rgb;\n)(.*?)(    float scale = 1\.0;)", norm, re.S)
+          assert m, "Color/scale block not found in layers.rs"
+          print("layers.rs original color guard:", repr(m.group(2)))
+          new_guard = "    if (!all(isfinite(color)) || any(color < 0.0) || any(color >= 48.0)) return;\n"
+          norm = norm[:m.start(2)] + new_guard + norm[m.end(2):]
+          p_layers.write_text(norm.replace("\n", nl), encoding="utf-8")
+          print("Patched crates/larp-gpu/src/rrraw/layers.rs")
 
           # 7. distance.rs: accept SSR hit owners (bit 30) alongside RT hits (bit 31)
           patch_file("crates/larp-gpu/src/rrraw/distance.rs", [(
