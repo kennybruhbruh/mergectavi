@@ -540,10 +540,32 @@ jobs:
               "    return (packed_owner & 0x80000000u) != 0u && (packed_owner & 0x20000000u) == 0u && packed_owner != 0xffffffffu;",
               "    return (packed_owner & 0xc0000000u) != 0u && (packed_owner & 0x20000000u) == 0u && packed_owner != 0xffffffffu;",
           )])
+
+          # 8. by_hash/code.rs: port Nerr 7.1 raw-reflection rules for 4031c6c05fa7ec48 (no temporal blur)
+          #    and 7168dd781ca7efb9 (SSR sample-table rotation), using inline constant 31 (0xBEE1_039F)
+          patch_file("crates/larp-shader/src/emit/by_hash/code.rs", [
+              (
+                  "    Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },\n\n]\n}",
+                  """    Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },
+              // 4031c6c05fa7ec48 (CS_TemporalResolveOpaque_FrameStatistics): zero temporal history weight for traced pixels (s97 = 31)
+              Code { len: 8768, fnv: 0xe827_beb1_db4e_c962, from: 0x0, to: 0xc, every_host: true, words: &[0xBEE1_039F, 0xBEE2_03FF, 0x3F66_6666] },
+              Code { len: 8768, fnv: 0xe827_beb1_db4e_c962, from: 0x1e70, to: 0x1e98, every_host: true, words: &[0xD501_0004, 0x0010_C4F2, 0x0E12_1909, 0x0818_0F10, 0x2012_12F2, 0x7E12_1109, 0x7E16_0B09, 0x7E16_570B, 0x0816_16F2, 0x2C16_1661] },
+              // 7168dd781ca7efb9 (CS_RayPrePass_Opaque_SSR): rotate 128x128 sample table by (37k, 89k) every 8 frames (s97 = 31)
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x0, to: 0xc, every_host: true, words: &[0xBEE1_039F] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x458, to: 0x45c, every_host: true, words: &[0x9064_8340] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x47c, to: 0x480, every_host: true, words: &[0x8764_6164] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x498, to: 0x49c, every_host: true, words: &[0x9365_A564] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x4b0, to: 0x4b4, every_host: true, words: &[0xB864_0059] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x195c, to: 0x1968, every_host: true, words: &[0x4A32_3265, 0xD747_001A, 0x021C_C91A] },
+              Code { len: 12544, fnv: 0xaae9_fff3_0468_3566, from: 0x1980, to: 0x198c, every_host: true, words: &[0xD54A_001A, 0x0466_34FF, 0x0000_3F80] },
+          ]
+          }""",
+              ),
+          ])
           '@
           $py | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          
+
       - name: Build larp.exe
         working-directory: lmb-src
         shell: pwsh
