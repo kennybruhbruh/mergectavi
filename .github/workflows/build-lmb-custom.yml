@@ -1,4 +1,4 @@
-name: "Build LMB 0.8.1 (Multi-PR + Night Lighting + GBuffer RR Fix)"
+name: Build LMB 0.8.1 (Multi-PR + Night Lighting + GBuffer RR + GI High Full Refl)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         type: string
         default: "v0.8.1"
       pr_numbers:
-        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554 780 735 219; puste = pomin)"
+        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554 780; puste = pomin)"
         type: string
         default: ""
       apply_night_lighting:
@@ -17,6 +17,10 @@ on:
         default: true
       apply_gbuffer_rr_fix:
         description: "Naloz poprawke gbuffer.rs (brak fallbacku RR przy lustrach/szkle)"
+        type: boolean
+        default: true
+      apply_high_full_reflections:
+        description: "Naloz port Nerr: Full-res reflections at GI High (rtultra.rs)"
         type: boolean
         default: true
       target_cpu:
@@ -93,20 +97,20 @@ jobs:
           text = p.read_text(encoding="utf-8")
 
           pat_219_then_843 = re.compile(
-              r"<<<<<<<[^\n]*\n"
+              r"<<<<<<<[^\r\n]*\r?\n"
               r"([ \t]*)for command in lane\.unsubmitted\.drain\(\.\.\) \{\r?\n"
               r"=======\r?\n"
               r"\1let submitted_at = queue_age_now\(\);\r?\n"
               r"\1for command in std::mem::take\(&mut lane\.unsubmitted\) \{\r?\n"
-              r">>>>>>>[^\n]*\n"
+              r">>>>>>>[^\r\n]*\r?\n"
           )
           pat_843_then_219 = re.compile(
-              r"<<<<<<<[^\n]*\n"
+              r"<<<<<<<[^\r\n]*\r?\n"
               r"([ \t]*)let submitted_at = queue_age_now\(\);\r?\n"
               r"\1for command in std::mem::take\(&mut lane\.unsubmitted\) \{\r?\n"
               r"=======\r?\n"
               r"\1for command in lane\.unsubmitted\.drain\(\.\.\) \{\r?\n"
-              r">>>>>>>[^\n]*\n"
+              r">>>>>>>[^\r\n]*\r?\n"
           )
           repl = r"\1let submitted_at = queue_age_now();\n\1for command in lane.unsubmitted.drain(..) {\n"
 
@@ -141,7 +145,7 @@ jobs:
           PR_NORMALIZED=$(IFS=,; echo "${PRS[*]}")
           echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
           echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
-          
+
       - name: Apply texevents.rs read-buffer fix for PR #219 (679ce69)
         working-directory: lmb-src
         shell: bash
@@ -262,6 +266,146 @@ jobs:
           print("Nalozono poprawke gbuffer.rs (KEPT_TARGETS / guide_slot).")
           PY
 
+      - name: Apply GI High full-res reflections port (rtultra.rs)
+        if: ${{ inputs.apply_high_full_reflections }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          import sys, textwrap
+          from pathlib import Path
+
+          p = Path("crates/larp-hle/src/rtultra.rs")
+          text = p.read_text(encoding="utf-8")
+
+          if "Q2_REFL_SHIFTS" in text:
+              print("Port GI High full-res reflections (Q2_REFL_SHIFTS) jest juz obecny - pomijam.")
+              sys.exit(0)
+
+          def replace_once(src: str, old: str, new: str, label: str) -> str:
+              n = src.count(old)
+              assert n == 1, f"Oczekiwano 1 dopasowania dla '{label}', znaleziono {n}"
+              return src.replace(old, new, 1)
+
+          text = replace_once(
+              text,
+              "const GI_TIER: usize = 0x06B4_DEF4;\nconst SR_UPSCALE: usize = 0x06B4_DF58;",
+              textwrap.dedent("""\
+                  const GI_TIER: usize = 0x06B4_DEF4;
+                  /// The High row's three reflection size shifts: `SR_RESET` makes every stochastic reflection
+                  /// texture at the render size divided by `1 << shift` (High 1 = half, Ultra 0 = full).
+                  const Q2_REFL_SHIFTS: [usize; 3] = [Q2 + 0x20, Q2 + 0x24, Q2 + 0x28];
+                  const SR_UPSCALE: usize = 0x06B4_DF58;"""),
+              "Q2_REFL_SHIFTS",
+          )
+
+          text = replace_once(
+              text,
+              textwrap.dedent("""\
+                  static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
+                  static Q3_READY: AtomicBool = AtomicBool::new(false);
+                  static UPSCALE_OK: AtomicBool = AtomicBool::new(false);"""),
+              textwrap.dedent("""\
+                  static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
+                  static Q3_READY: AtomicBool = AtomicBool::new(false);
+                  static UPSCALE_OK: AtomicBool = AtomicBool::new(false);
+                  static HIGH_FULL_WANTED: AtomicBool = AtomicBool::new(false);
+                  static HIGH_FULL: AtomicBool = AtomicBool::new(false);
+                  static HIGH_FULL_CHECKED: AtomicBool = AtomicBool::new(false);
+
+                  fn high_full_wanted(value: Option<&str>) -> bool {
+                      !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+                  }
+
+                  unsafe fn ensure_high_full(base: usize) {
+                      if !HIGH_FULL_WANTED.load(Relaxed)
+                          || !UPSCALE_OK.load(Relaxed)
+                          || HIGH_FULL.load(Acquire)
+                          || HIGH_FULL_CHECKED.swap(true, Relaxed)
+                      {
+                          return;
+                      }
+                      let shifts = Q2_REFL_SHIFTS.map(|rva| unsafe { read::<i32>(base, rva) });
+                      if shifts == [1, 1, 1] {
+                          for rva in Q2_REFL_SHIFTS {
+                              unsafe { write(base, rva, 0i32) };
+                          }
+                          HIGH_FULL.store(true, Release);
+                          tracing::info!(
+                              "RT Ultra: reflections at full render size at GI High (LARP_RT_HIGH_FULL_REFLECTIONS=0 keeps half)"
+                          );
+                      } else if shifts == [0, 0, 0] {
+                          HIGH_FULL.store(true, Release);
+                          tracing::info!(
+                              "RT Ultra: GI High reflection size shifts already [0, 0, 0]; keeping full-res sync active"
+                          );
+                      } else {
+                          tracing::warn!(
+                              ?shifts,
+                              "RT Ultra: GI High reflection size shifts are not retail [1, 1, 1]; left at half size"
+                          );
+                      }
+                  }"""),
+              "HIGH_FULL statics",
+          )
+
+          text = replace_once(
+              text,
+              "            let tier: i32 = read(base, GI_TIER);\n            let full_res = tier == 3 && q3_ready();",
+              "            let tier: i32 = read(base, GI_TIER);\n            let full_res = (tier == 3 && q3_ready()) || (tier == 2 && HIGH_FULL.load(Acquire));",
+              "sync_upscale full_res",
+          )
+
+          old_reset = textwrap.indent(textwrap.dedent("""\
+              let base = BASE.load(Relaxed);
+              unsafe {
+                  guard_q3(base);
+                  if q3_ready() {
+                      write_q3_row(base, true);
+                  }
+                  sync_upscale(base);
+              }"""), "    ")
+
+          new_reset = textwrap.indent(textwrap.dedent("""\
+              let base = BASE.load(Relaxed);
+              unsafe {
+                  ensure_high_full(base);
+                  guard_q3(base);
+                  if q3_ready() {
+                      write_q3_row(base, true);
+                  }
+                  sync_upscale(base);
+              }"""), "    ")
+
+          text = replace_once(text, old_reset, new_reset, "on_sr_reset")
+
+          old_install = textwrap.indent(textwrap.dedent("""\
+              let upscale = unsafe { read::<u8>(base, SR_UPSCALE) };
+              UPSCALE_OK.store(upscale == 1, Relaxed);
+              if upscale != 1 {
+                  tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
+              }"""), "    ")
+
+          new_install = textwrap.indent(textwrap.dedent("""\
+              let upscale = unsafe { read::<u8>(base, SR_UPSCALE) };
+              UPSCALE_OK.store(upscale == 1, Relaxed);
+              if upscale != 1 {
+                  tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
+              }
+              let want_high_full = high_full_wanted(std::env::var("LARP_RT_HIGH_FULL_REFLECTIONS").ok().as_deref());
+              HIGH_FULL_WANTED.store(want_high_full, Relaxed);
+              if want_high_full && UPSCALE_OK.load(Relaxed) {
+                  tracing::info!("RT Ultra: full-res reflections at GI High armed (applies on SR_RESET when rrtitle is not armed)");
+              }"""), "    ")
+
+          text = replace_once(text, old_install, new_install, "install high_full")
+
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print("Nalozono port GI High full-res reflections w crates/larp-hle/src/rtultra.rs.")
+          PY
+
       - name: Show applied changes
         working-directory: lmb-src
         shell: bash
@@ -337,6 +481,7 @@ jobs:
           pr_numbers=${PR_NORMALIZED}
           night_lighting=${{ inputs.apply_night_lighting }}
           gbuffer_rr_fix=${{ inputs.apply_gbuffer_rr_fix }}
+          high_full_reflections=${{ inputs.apply_high_full_reflections }}
           target_cpu=${{ inputs.target_cpu }}
           output_name=$OUT_NAME
           EOF
