@@ -62,6 +62,8 @@ jobs:
             exit 0
           fi
 
+          PYTHON_BIN=$(command -v python || command -v python3)
+
           for PR_NUM in "${PRS[@]}"; do
             if [[ ! "$PR_NUM" =~ ^[0-9]+$ ]]; then
               echo "::error::Niepoprawny numer PR: '$PR_NUM'. Podaj same liczby oddzielone przecinkiem lub spacja."
@@ -81,12 +83,54 @@ jobs:
             else
               echo "Direct apply failed for PR #${PR_NUM}, trying --3way..."
               if ! git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' --3way "../pr-${PR_NUM}.diff"; then
-                echo "::error::Realny konflikt 3-way przy nakladaniu PR #${PR_NUM}:"
-                git diff --name-only --diff-filter=U | while IFS= read -r f; do
-                  echo "=== Konflikt w pliku: $f ==="
-                  grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
-                done
-                exit 1
+                RESOLVED=0
+                if git diff --name-only --diff-filter=U | grep -qx 'crates/larp-hle/src/modules/dstorage.rs'; then
+                  "$PYTHON_BIN" - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("crates/larp-hle/src/modules/dstorage.rs")
+          text = p.read_text(encoding="utf-8")
+
+          pat_219_then_843 = re.compile(
+              r"<<<<<<<[^\n]*\n"
+              r"([ \t]*)for command in lane\.unsubmitted\.drain\(\.\.\) \{\r?\n"
+              r"=======\r?\n"
+              r"\1let submitted_at = queue_age_now\(\);\r?\n"
+              r"\1for command in std::mem::take\(&mut lane\.unsubmitted\) \{\r?\n"
+              r">>>>>>>[^\n]*\n"
+          )
+          pat_843_then_219 = re.compile(
+              r"<<<<<<<[^\n]*\n"
+              r"([ \t]*)let submitted_at = queue_age_now\(\);\r?\n"
+              r"\1for command in std::mem::take\(&mut lane\.unsubmitted\) \{\r?\n"
+              r"=======\r?\n"
+              r"\1for command in lane\.unsubmitted\.drain\(\.\.\) \{\r?\n"
+              r">>>>>>>[^\n]*\n"
+          )
+          repl = r"\1let submitted_at = queue_age_now();\n\1for command in lane.unsubmitted.drain(..) {\n"
+
+          new_text, n1 = pat_219_then_843.subn(repl, text)
+          new_text, n2 = pat_843_then_219.subn(repl, new_text)
+
+          if (n1 + n2) > 0:
+              p.write_text(new_text, encoding="utf-8", newline="\n")
+              print(f"Auto-rozwiazano konflikt PR #219 + #843 w dstorage.rs (dopasowan: {n1 + n2}).")
+          PY
+                  if ! grep -qE '^(<<<<<<<|=======|>>>>>>>)' crates/larp-hle/src/modules/dstorage.rs; then
+                    git add crates/larp-hle/src/modules/dstorage.rs
+                    RESOLVED=1
+                  fi
+                fi
+
+                if [ "$RESOLVED" -ne 1 ] || [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+                  echo "::error::Nie udalo sie nalozyc PR #${PR_NUM} (konflikt 3-way lub blad git apply):"
+                  git diff --name-only --diff-filter=U | while IFS= read -r f; do
+                    echo "=== Konflikt w pliku: $f ==="
+                    grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
+                  done
+                  exit 1
+                fi
               fi
             fi
 
@@ -97,7 +141,7 @@ jobs:
           PR_NORMALIZED=$(IFS=,; echo "${PRS[*]}")
           echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
           echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
-
+          
       - name: Apply texevents.rs read-buffer fix for PR #219 (679ce69)
         working-directory: lmb-src
         shell: bash
