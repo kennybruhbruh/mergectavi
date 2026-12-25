@@ -45,6 +45,7 @@ jobs:
           repository: larp-more-better/larp-more-better
           ref: ${{ inputs.base_ref }}
           path: lmb-src
+          fetch-depth: 0
 
       - name: Apply PR patches
         working-directory: lmb-src
@@ -70,15 +71,26 @@ jobs:
             echo "=== Pobieranie i nakladanie PR #${PR_NUM} ==="
             curl -fsSL "https://github.com/larp-more-better/larp-more-better/pull/${PR_NUM}.diff" -o "../pr-${PR_NUM}.diff"
 
-            if git apply --ignore-space-change --ignore-whitespace --check "../pr-${PR_NUM}.diff"; then
-              git apply --ignore-space-change --ignore-whitespace "../pr-${PR_NUM}.diff"
-            elif git apply --ignore-space-change --ignore-whitespace -C2 --check "../pr-${PR_NUM}.diff"; then
+            if git apply --reverse --check --ignore-space-change --ignore-whitespace --exclude='docs/*' "../pr-${PR_NUM}.diff" 2>/dev/null; then
+              echo "PR #${PR_NUM} jest juz zawarty w bazie - pomijam."
+            elif git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' --check "../pr-${PR_NUM}.diff"; then
+              git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' "../pr-${PR_NUM}.diff"
+            elif git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' -C2 --check "../pr-${PR_NUM}.diff"; then
               echo "Standard apply failed for PR #${PR_NUM}, applying with -C2..."
-              git apply --ignore-space-change --ignore-whitespace -C2 "../pr-${PR_NUM}.diff"
+              git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' -C2 "../pr-${PR_NUM}.diff"
             else
               echo "Direct apply failed for PR #${PR_NUM}, trying --3way..."
-              git apply --ignore-space-change --ignore-whitespace --3way "../pr-${PR_NUM}.diff"
+              if ! git apply --ignore-space-change --ignore-whitespace --exclude='docs/*' --3way "../pr-${PR_NUM}.diff"; then
+                echo "::error::Realny konflikt 3-way przy nakladaniu PR #${PR_NUM}:"
+                git diff --name-only --diff-filter=U | while IFS= read -r f; do
+                  echo "=== Konflikt w pliku: $f ==="
+                  grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
+                done
+                exit 1
+              fi
             fi
+
+            git add -A
           done
 
           PR_TAG=$(IFS=-; echo "${PRS[*]}")
