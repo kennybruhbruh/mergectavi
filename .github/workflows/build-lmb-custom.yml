@@ -453,11 +453,17 @@ jobs:
               p.write_text(norm.replace("\n", nl), encoding="utf-8")
               print(f"Patched {path_str}")
 
-          # 1. rrtitle.rs: keep Screen-Space Reflections enabled (do not patch no_screen_space)
-          patch_file("crates/larp-hle/src/rrtitle.rs", [(
-              "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Write(&[0xb0, 0x00, 0x90]),",
-              "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Check,",
-          )])
+          # 1. rrtitle.rs: keep Screen-Space Reflections and frame history (do not patch cut_each_frame or no_screen_space)
+          patch_file("crates/larp-hle/src/rrtitle.rs", [
+              (
+                  "        expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],\n        place: Place::Write(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]),",
+                  "        expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],\n        place: Place::Check,",
+              ),
+              (
+                  "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Write(&[0xb0, 0x00, 0x90]),",
+                  "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Check,",
+              ),
+          ])
 
           # 2. rrraw.rs: capture ray words from RayPrePass_Opaque_SSR (7168dd781ca7efb9) in Beer boot mode
           patch_file("crates/larp-gpu/src/rrraw.rs", [
