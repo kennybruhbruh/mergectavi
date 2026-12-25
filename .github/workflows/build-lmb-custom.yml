@@ -1,4 +1,4 @@
-name: Build LMB 0.8.1 (Multi-PR + Night Lighting)
+name: "Build LMB 0.8.1 (Multi-PR + Night Lighting + GBuffer RR Fix)"
 
 on:
   workflow_dispatch:
@@ -8,11 +8,15 @@ on:
         type: string
         default: "v0.8.1"
       pr_numbers:
-        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554, 596; puste = pomin)"
+        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554 780 735 219; puste = pomin)"
         type: string
-        default: "554"
+        default: ""
       apply_night_lighting:
         description: "Naloz patches/lmb081.patch (tylko silnik, bez launcher/)"
+        type: boolean
+        default: true
+      apply_gbuffer_rr_fix:
+        description: "Naloz poprawke gbuffer.rs (brak fallbacku RR przy lustrach/szkle)"
         type: boolean
         default: true
       target_cpu:
@@ -119,6 +123,89 @@ jobs:
             git apply --ignore-space-change --ignore-whitespace --exclude='launcher/*' -C2 "$PATCH_FILE"
           fi
 
+      - name: Apply gbuffer.rs multi-pass RR guide fix
+        if: ${{ inputs.apply_gbuffer_rr_fix }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          import re, sys, textwrap
+          from pathlib import Path
+
+          p = Path("crates/larp-gpu/src/gbuffer.rs")
+          text = p.read_text(encoding="utf-8")
+
+          if "static KEPT_TARGETS" in text:
+              print("Poprawka gbuffer.rs (KEPT_TARGETS) jest juz obecna - pomijam.")
+              sys.exit(0)
+
+          pat_keep = re.compile(r"^([ \t]*)keep\(&mut all, seen\);$", re.MULTILINE)
+          text, n1 = pat_keep.subn(r"\1keep(&mut all, seen);\n\1publish(&all);", text)
+          assert n1 == 1, f"Oczekiwano 1 dopasowania keep(&mut all, seen);, znaleziono {n1}"
+
+          pat_clear = re.compile(
+              r"(pub\(crate\)\s+fn\s+clear\s*\([^)]*\)\s*\{(?:(?!^\}).)*?)^([ \t]*)seen\.clear\(\);$",
+              re.MULTILINE | re.DOTALL,
+          )
+          text, n2 = pat_clear.subn(r"\1\2seen.clear();\n\2publish(&seen);", text)
+          assert n2 == 1, f"Oczekiwano 1 dopasowania seen.clear(); w fn clear(), znaleziono {n2}"
+
+          old_block = textwrap.dedent("""\
+              static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+              /// The guide slot title resource `resource` is bound to in the G-buffer kept, while binds are watched.
+              pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+                  if resource == 0 || !watching() {
+                      return None;
+                  }
+                  GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+              }""")
+
+          new_block = textwrap.dedent("""\
+              static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+              /// The guide targets of every G-buffer in [`SEEN`], for [`guide_slot`] without its lock.
+              static KEPT_TARGETS: [[AtomicUsize; 3]; KEPT] = [const { [const { AtomicUsize::new(0) }; 3] }; KEPT];
+
+              /// Shows [`guide_slot`] the G-buffers kept. Called with [`SEEN`] locked.
+              fn publish(all: &[Seen]) {
+                  for (at, targets) in KEPT_TARGETS.iter().enumerate() {
+                      let slots = all.get(at).map_or([0; 3], |seen| seen.slots);
+                      for (target, resource) in targets.iter().zip(slots) {
+                          target.store(resource, Relaxed);
+                      }
+                  }
+              }
+
+              /// Guides of another G-buffer than the last one bound that [`guide_slot`] knew.
+              static OTHER_PASS_GUIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+              /// The guide slot title resource `resource` is bound to in a G-buffer kept, while binds are watched.
+              pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+                  if resource == 0 || !watching() {
+                      return None;
+                  }
+                  let slot_in = |targets: &[AtomicUsize; 3]| targets.iter().position(|target| target.load(Relaxed) == resource);
+                  slot_in(&GUIDE_TARGETS).or_else(|| {
+                      let slot = KEPT_TARGETS.iter().find_map(slot_in)?;
+                      let known = OTHER_PASS_GUIDES.fetch_add(1, Relaxed) + 1;
+                      if known.is_power_of_two() {
+                          tracing::info!(slot, known, "DLSS Ray Reconstruction: a guide of another G-buffer pass than the last one bound is kept");
+                      }
+                      Some(slot)
+                  })
+              }""")
+
+          cnt = text.count(old_block)
+          assert cnt == 1, f"Oczekiwano 1 dopasowania bloku GUIDE_TARGETS/guide_slot, znaleziono {cnt}"
+          text = text.replace(old_block, new_block, 1)
+
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print("Nalozono poprawke gbuffer.rs (KEPT_TARGETS / guide_slot).")
+          PY
+
       - name: Show applied changes
         working-directory: lmb-src
         shell: bash
@@ -193,6 +280,7 @@ jobs:
           base_ref=${{ inputs.base_ref }}
           pr_numbers=${PR_NORMALIZED}
           night_lighting=${{ inputs.apply_night_lighting }}
+          gbuffer_rr_fix=${{ inputs.apply_gbuffer_rr_fix }}
           target_cpu=${{ inputs.target_cpu }}
           output_name=$OUT_NAME
           EOF
