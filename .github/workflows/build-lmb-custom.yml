@@ -432,7 +432,106 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          
+      - name: Patch Beer RR (keep SSR + Nerr 7.1 energy/layers preserve)
+        working-directory: lmb-src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $py = @'
+          from pathlib import Path
 
+          def patch_file(path_str: str, replacements: list[tuple[str, str]]) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              nl = "\r\n" if "\r\n" in text else "\n"
+              norm = text.replace("\r\n", "\n")
+              for old, new in replacements:
+                  assert old in norm, f"Pattern not found in {path_str}:\n{old}"
+                  assert norm.count(old) == 1, f"Pattern matched {norm.count(old)}x in {path_str}"
+                  norm = norm.replace(old, new, 1)
+              p.write_text(norm.replace("\n", nl), encoding="utf-8")
+              print(f"Patched {path_str}")
+
+          # 1. rrtitle.rs: keep Screen-Space Reflections enabled (do not patch no_screen_space)
+          patch_file("crates/larp-hle/src/rrtitle.rs", [(
+              "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Write(&[0xb0, 0x00, 0x90]),",
+              "        expect: &[0x0f, 0x93, 0xc0],\n        place: Place::Check,",
+          )])
+
+          # 2. rrraw.rs: capture ray words from RayPrePass_Opaque_SSR (7168dd781ca7efb9) in Beer boot mode
+          patch_file("crates/larp-gpu/src/rrraw.rs", [
+              (
+                  "    let recorded = match role {\n        Role::Prepass => {",
+                  "    let recorded = match role {\n        Role::Prepass | Role::SsrVariant => {",
+              ),
+              (
+                  "        Role::StockOnly | Role::SsrVariant => {",
+                  "        Role::StockOnly => {",
+              ),
+          ])
+
+          # 3. indirect.rs: allow indirect predication on SsrVariant alongside Prepass
+          patch_file("crates/larp-gpu/src/rrraw/indirect.rs", [(
+              "        Some(Prepass | Cull) => !on_wine,",
+              "        Some(Prepass | SsrVariant | Cull) => !on_wine,",
+          )])
+
+          # 4. state.rs: BeerPasses::ready should not fail verdict when SsrVariant replaces OPAQUE
+          patch_file("crates/larp-gpu/src/rrraw/state.rs", [(
+              "        self.energy == 1 && EVERY_FRAME.into_iter().all(|program| self.siblings & program_bit(program) != 0)",
+              "        self.energy == 1 && (self.siblings & program_bit(MATERIAL) != 0)",
+          )])
+
+          # 5. energy.rs: match Nerr 7.1 — preserve original resolve when a pixel has no RT/SSR ray sample
+          patch_file("crates/larp-gpu/src/rrraw/energy.rs", [
+              (
+                  "void store_sample(uint2 p, float3 rgb) {\n    rgb.r =",
+                  "void store_sample(uint2 p, float3 rgb) {\n    if (!all(isfinite(rgb)) || any(rgb < 0.0)) return;\n    rgb.r =",
+              ),
+              (
+                  "    bool filled = own_word != 0xffffffffu && (own_word & 0x20000000u) != 0u;",
+                  "    bool has_sample = own_word != 0xffffffffu && (own_word & 0x20000000u) == 0u && all(isfinite(own_rgb)) && all(own_rgb >= 0.0);",
+              ),
+              (
+                  "        if (own_inside) {\n            float scale =",
+                  "        if (own_inside && has_sample) {\n            float scale =",
+              ),
+              (
+                  "            store_sample(dtid.xy, filled ? 0.0 : raw);",
+                  "            store_sample(dtid.xy, raw);",
+              ),
+              (
+                  "    if (dtid.x >= width || dtid.y >= height)\n        return;",
+                  "    if (!own_inside || !has_sample)\n        return;",
+              ),
+              (
+                  "        store_sample(dtid.xy, filled ? 0.0 : own_rgb);",
+                  "        store_sample(dtid.xy, own_rgb);",
+              ),
+          ])
+
+          # 6. layers.rs: match Nerr 7.1 — preserve bright (>= 48.0) and filled pixels on water/glass
+          patch_file("crates/larp-gpu/src/rrraw/layers.rs", [
+              (
+                  "    if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;",
+                  "    if (word == 0xffffffffu || filled) return;",
+              ),
+              (
+                  "    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;",
+                  "    if (!all(isfinite(color)) || any(color < 0.0) || any(color >= 48.0)) return;",
+              ),
+          ])
+
+          # 7. distance.rs: accept SSR hit owners (bit 30) alongside RT hits (bit 31)
+          patch_file("crates/larp-gpu/src/rrraw/distance.rs", [(
+              "    return (packed_owner & 0x80000000u) != 0u && (packed_owner & 0x20000000u) == 0u && packed_owner != 0xffffffffu;",
+              "    return (packed_owner & 0xc0000000u) != 0u && (packed_owner & 0x20000000u) == 0u && packed_owner != 0xffffffffu;",
+          )])
+          '@
+          $py | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          
       - name: Build larp.exe
         working-directory: lmb-src
         shell: pwsh
