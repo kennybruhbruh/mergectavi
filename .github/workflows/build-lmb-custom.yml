@@ -1,14 +1,14 @@
-name: Build LMB 0.8.1 (Multi-PR + Night Lighting + GBuffer RR + GI High Full Refl)
+name: Build LMB 0.8.1 (Multi-PR + Night Lighting + GBuffer RR + GI High + Backports)
 
 on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: "Tag lub commit bazowy w larp-more-better"
+        description: "Tag lub commit bazowy w larp-more-better (zostaw v0.8.1 dla wersji 8.1)"
         type: string
         default: "v0.8.1"
       pr_numbers:
-        description: "Numery PR z larp-more-better (po przecinku lub spacji, np. 554 780; puste = pomin)"
+        description: "Numery PR z larp-more-better pod 0.8.x (po przecinku lub spacji; puste = pomin)"
         type: string
         default: ""
       apply_night_lighting:
@@ -23,6 +23,22 @@ on:
         description: "Naloz port Nerr: Full-res reflections at GI High (rtultra.rs)"
         type: boolean
         default: true
+      apply_beer_ssr_fix:
+        description: "Naloz Patch Beer RR (keep SSR + Nerr 7.1 energy/layers preserve)"
+        type: boolean
+        default: true
+      apply_flicker_patch1:
+        description: "Naloz Patch 1: wylacz live compaction (mips.rs) + zerowanie alias-pool UAV (barriers.rs)"
+        type: boolean
+        default: true
+      apply_v091_shader_backports:
+        description: "Backport z v0.9.1: local shadow denoiser /9 + cascade cull (code.rs) + woda 21:9 (indirect.rs)"
+        type: boolean
+        default: true
+      apply_v091_sampler_bias:
+        description: "Backport z v0.9.1: NVIDIA DLSS mip bias pod RR (sampler.rs - jednorazowa przebudowa cache PSO)"
+        type: boolean
+        default: false
       target_cpu:
         description: "Docelowa architektura CPU (znver4 = 7500F, znver5 = 9800X3D)"
         type: choice
@@ -50,6 +66,15 @@ jobs:
           ref: ${{ inputs.base_ref }}
           path: lmb-src
           fetch-depth: 0
+
+      - name: Verify LMB base ref
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Requested base_ref: ${{ inputs.base_ref }}"
+          git log -1 --oneline --decorate
+          echo "Resolved ref: $(git describe --tags --always)"
 
       - name: Apply PR patches
         working-directory: lmb-src
@@ -406,40 +431,15 @@ jobs:
           print("Nalozono port GI High full-res reflections w crates/larp-hle/src/rtultra.rs.")
           PY
 
-      - name: Show applied changes
-        working-directory: lmb-src
-        shell: bash
-        run: |
-          git status --short
-          git diff HEAD --stat
-
-      - name: Setup Rust toolchain
-        working-directory: lmb-src
-        shell: bash
-        run: |
-          rustup show active-toolchain
-          rustup target add x86_64-pc-windows-msvc
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: lmb-src -> target
-          key: lmb-${{ inputs.base_ref }}-${{ inputs.target_cpu }}
-
-      - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-          
       - name: Patch Beer RR (keep SSR + Nerr 7.1 energy/layers preserve)
+        if: ${{ inputs.apply_beer_ssr_fix }}
         working-directory: lmb-src
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $py = @'
           from pathlib import Path
+          import re
 
           def patch_file(path_str: str, replacements: list[tuple[str, str]]) -> None:
               p = Path(path_str)
@@ -518,7 +518,6 @@ jobs:
           ])
 
           # 6. layers.rs: match Nerr 7.1 — preserve bright (>= 48.0) and filled pixels on water/glass
-          import re
           p_layers = Path("crates/larp-gpu/src/rrraw/layers.rs")
           txt = p_layers.read_text(encoding="utf-8")
           nl = "\r\n" if "\r\n" in txt else "\n"
@@ -565,6 +564,229 @@ jobs:
           '@
           $py | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Apply Flicker Patch 1 (mips.rs compaction off + barriers.rs alias-pool UAV zeroing)
+        if: ${{ inputs.apply_flicker_patch1 }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          import re
+          from pathlib import Path
+
+          # 1. crates/larp-gpu/src/mips.rs — wylaczenie live texture heap compaction
+          mips_path = Path("crates/larp-gpu/src/mips.rs")
+          mips = mips_path.read_text(encoding="utf-8")
+          if "lmb-flicker-patch1" not in mips:
+              mips_target = "fn compact_look() {"
+              cnt = mips.count(mips_target)
+              assert cnt == 1, f"Oczekiwano 1 dopasowania '{mips_target}' w {mips_path}, znaleziono {cnt}"
+              mips = mips.replace(
+                  mips_target,
+                  "#[allow(unreachable_code)]\nfn compact_look() {\n    return; // lmb-flicker-patch1",
+                  1,
+              )
+              mips_path.write_text(mips, encoding="utf-8", newline="\n")
+              print(f"Patched {mips_path}")
+          else:
+              print(f"{mips_path} juz spatchowany - pomijam.")
+
+          # 2. crates/larp-gpu/src/barriers.rs — zerowanie alias-pool UAV przy LARP_ALIAS_SHARE=0 + brak elizji KnownZero
+          barriers_path = Path("crates/larp-gpu/src/barriers.rs")
+          barriers = barriers_path.read_text(encoding="utf-8")
+          if "lmb-flicker-patch1" not in barriers:
+              dz_target = "DiscardZeroMode::Auto => pooled || (in_alias_pool && has_clear_color),"
+              cnt = barriers.count(dz_target)
+              assert cnt == 1, f"Oczekiwano 1 dopasowania DiscardZeroMode::Auto w {barriers_path}, znaleziono {cnt}"
+              barriers = barriers.replace(
+                  dz_target,
+                  "DiscardZeroMode::Auto => pooled || in_alias_pool, // lmb-flicker-patch1",
+                  1,
+              )
+
+              elide_re = re.compile(
+                  r"(if matches!\(taken, Taken::Cleared \| Taken::Copied\)\r?\n[ \t]+)&& s3_fast_clear_enabled\(\)"
+              )
+              barriers, n = elide_re.subn(r"\1&& false && s3_fast_clear_enabled()", barriers)
+              assert n == 1, f"Oczekiwano 1 dopasowania elided_known_zero w {barriers_path}, znaleziono {n}"
+
+              barriers_path.write_text(barriers, encoding="utf-8", newline="\n")
+              print(f"Patched {barriers_path}")
+          else:
+              print(f"{barriers_path} juz spatchowany - pomijam.")
+          PY
+          git diff -- crates/larp-gpu/src/mips.rs crates/larp-gpu/src/barriers.rs
+
+      - name: Apply v0.9.1 shader & ultrawide water backports (code.rs + indirect.rs)
+        if: ${{ inputs.apply_v091_shader_backports }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          from pathlib import Path
+
+          # 1. crates/larp-shader/src/emit/by_hash/code.rs
+          code_path = Path("crates/larp-shader/src/emit/by_hash/code.rs")
+          raw = code_path.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in raw else "\n"
+          norm = raw.replace("\r\n", "\n")
+
+          # 1a. Local shadow denoisers (b1eb5db361c10621 & c07823591d4c66c0): /9 fix against 6-bit atlas wrap speckles
+          if "0xb4e6_f7a4_f66f_a67a" not in norm:
+              anchor_fog = "    // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog"
+              assert norm.count(anchor_fog) == 1, f"Anchor not found uniquely in {code_path}: {anchor_fog}"
+              local_shadow_rules = """    // Backport v0.9.1: b1eb5db361c10621 and c07823591d4c66c0 (local shadow denoisers, * 1/9)
+              Code {
+                  len: 9536,
+                  fnv: 0xb4e6_f7a4_f66f_a67a,
+                  from: 0x23c0,
+                  to: 0x241c,
+                  every_host: true,
+                  words: &[
+                      0xBE86_047E, 0x7E20_0500, 0x7DA4_0010, 0xD760_0010,
+                      0x0000_2105, 0x7E0E_0210, 0xBE86_3A06, 0xBF89_FFF9,
+                      0xBEFE_0404, 0x0600_1507, 0x4A0E_1109, 0xBE86_047E,
+                      0x7E20_0507, 0x7DA4_0E10, 0xD760_0010, 0x0000_2105,
+                      0x7E16_0210, 0xBE86_3A06, 0xBF89_FFF9, 0xBEFE_0404,
+                      0x060A_010B, 0x100A_0AFF, 0x3DE3_8E39,
+                  ],
+              },
+              Code {
+                  len: 9536,
+                  fnv: 0xc068_29c0_7137_5be2,
+                  from: 0x2388,
+                  to: 0x23e4,
+                  every_host: true,
+                  words: &[
+                      0xBE86_047E, 0x7E20_0500, 0x7DA4_0010, 0xD760_0010,
+                      0x0000_2105, 0x7E0E_0210, 0xBE86_3A06, 0xBF89_FFF9,
+                      0xBEFE_0404, 0x0600_1507, 0x4A0E_1109, 0xBE86_047E,
+                      0x7E20_0507, 0x7DA4_0E10, 0xD760_0010, 0x0000_2105,
+                      0x7E16_0210, 0xBE86_3A06, 0xBF89_FFF9, 0xBEFE_0404,
+                      0x060A_010B, 0x100A_0AFF, 0x3DE3_8E39,
+                  ],
+              },
+          """
+              # Normalize 10-space indentation inside multiline string to 4 spaces
+              local_shadow_rules = "\n".join(
+                  (line[10:] if line.startswith("          ") else line)
+                  for line in local_shadow_rules.splitlines()
+              ) + "\n"
+              norm = norm.replace(anchor_fog, local_shadow_rules + anchor_fog, 1)
+              print("Backported local shadow denoiser /9 rules into code.rs")
+
+          # 1b. Shadow cascade culling rule (0xc76d_ec7e_ee91_9276)
+          if "0xc76d_ec7e_ee91_9276" not in norm:
+              anchor_tail = "    Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },"
+              assert norm.count(anchor_tail) == 1, f"Tail anchor not found uniquely in {code_path}"
+              cull_rules = """
+              // Backport v0.9.1: cascade culling (0xc76d_ec7e_ee91_9276)
+              Code {
+                  len: 11072,
+                  fnv: 0xc76d_ec7e_ee91_9276,
+                  from: 0x1864,
+                  to: 0x1874,
+                  every_host: true,
+                  words: &[
+                      0xBF8C_C07F, 0xBF06_800C, 0xBF82_0492, 0x7C0A_5A80,
+                  ],
+              },
+              Code {
+                  len: 11072,
+                  fnv: 0xc76d_ec7e_ee91_9276,
+                  from: 0x2ab8,
+                  to: 0x2b3c,
+                  every_host: true,
+                  words: &[
+                      0xF408_1825, 0xFA00_0180, 0x858C_807E, 0xBF8C_C07F, 0xF420_1930, 0xFA00_0090, 0xF420_1970, 0xFA00_00B0,
+                      0xF420_19B0, 0xFA00_006C, 0xBF8C_C07F, 0x7E3A_0264, 0x7E4C_0240, 0x7D8A_4A81, 0x023A_3A10, 0x024C_4C41,
+                      0x7D8A_4A82, 0x023A_3A65, 0x024C_4C42, 0x7D8A_4A83, 0x023A_3A18, 0x024C_4C66, 0x103A_3A66, 0x104C_4C18,
+                      0x104C_4CFF, 0x3FB3_3333, 0x7C18_4D1D, 0xBF09_FF66, 0x4100_0000, 0x85E4_807E, 0x88EA_646A, 0x878C_6A0C,
+                      0xBF82_FB4D,
+                  ],
+              },"""
+              cull_rules = "\n".join(
+                  (line[10:] if line.startswith("          ") else line)
+                  for line in cull_rules.splitlines()
+              )
+              norm = norm.replace(anchor_tail, anchor_tail + cull_rules, 1)
+              print("Backported cascade culling rules into code.rs")
+
+          code_path.write_text(norm.replace("\n", nl), encoding="utf-8")
+
+          # 2. crates/larp-gpu/src/indirect.rs — dodanie CS_TemporalResolve2_Water (9a33a94e28209a2f) do OVER dla 21:9
+          ind_path = Path("crates/larp-gpu/src/indirect.rs")
+          ind_raw = ind_path.read_text(encoding="utf-8")
+          ind_nl = "\r\n" if "\r\n" in ind_raw else "\n"
+          ind_norm = ind_raw.replace("\r\n", "\n")
+          if '"9a33a94e28209a2f"' not in ind_norm:
+              ind_anchor = '    ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p'
+              assert ind_norm.count(ind_anchor) == 1, f"OVER anchor not found uniquely in {ind_path}"
+              ind_add = '\n    ("9a33a94e28209a2f", OverKind::Tile16x16x4),        // TemporalResolve2_Water: 4 * ceil(W/16) * ceil(H/16)'
+              ind_norm = ind_norm.replace(ind_anchor, ind_anchor + ind_add, 1)
+              ind_path.write_text(ind_norm.replace("\n", ind_nl), encoding="utf-8")
+              print("Added 9a33a94e28209a2f (TemporalResolve2_Water) to OVER in indirect.rs")
+          PY
+          git diff -- crates/larp-gpu/src/indirect.rs
+
+      - name: Apply v0.9.1 sampler.rs DLSS-RR mip bias backport
+        if: ${{ inputs.apply_v091_sampler_bias }}
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          from pathlib import Path
+
+          p = Path("crates/larp-gpu/src/sampler.rs")
+          raw = p.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in raw else "\n"
+          norm = raw.replace("\r\n", "\n")
+
+          old_enum = "enum AutoCurve {"
+          old_arm = "            (false, false, true, _) => Self::Rr,"
+          assert norm.count(old_arm) == 1, f"Expected 1 match for AutoCurve::Rr arm in {p}, found {norm.count(old_arm)}"
+          norm = norm.replace(old_arm, "            (false, false, true, _) => Self::Nvidia,", 1)
+          if "#[allow(dead_code)]\nenum AutoCurve {" not in norm:
+              assert norm.count(old_enum) == 1, f"Expected 1 match for '{old_enum}' in {p}"
+              norm = norm.replace(old_enum, "#[allow(dead_code)]\nenum AutoCurve {", 1)
+
+          p.write_text(norm.replace("\n", nl), encoding="utf-8")
+          print("Backported v0.9.1 DLSS-RR NVIDIA mip bias curve into sampler.rs")
+          PY
+          git diff -- crates/larp-gpu/src/sampler.rs
+
+      - name: Show applied changes
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          git status --short
+          git diff HEAD --stat
+
+      - name: Setup Rust toolchain
+        working-directory: lmb-src
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lmb-src -> target
+          key: lmb-${{ inputs.base_ref }}-${{ inputs.target_cpu }}
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Build larp.exe
         working-directory: lmb-src
@@ -615,6 +837,10 @@ jobs:
           night_lighting=${{ inputs.apply_night_lighting }}
           gbuffer_rr_fix=${{ inputs.apply_gbuffer_rr_fix }}
           high_full_reflections=${{ inputs.apply_high_full_reflections }}
+          beer_ssr_fix=${{ inputs.apply_beer_ssr_fix }}
+          flicker_patch1=${{ inputs.apply_flicker_patch1 }}
+          v091_shader_backports=${{ inputs.apply_v091_shader_backports }}
+          v091_sampler_bias=${{ inputs.apply_v091_sampler_bias }}
           target_cpu=${{ inputs.target_cpu }}
           output_name=$OUT_NAME
           EOF
@@ -623,6 +849,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: larp-${{ inputs.base_ref }}-pr${{ env.PR_TAG }}-nl-${{ inputs.target_cpu }}
+          name: larp-${{ inputs.base_ref }}-pr${{ env.PR_TAG }}-nl-fp1-bp091-${{ inputs.target_cpu }}
           path: dist/
           retention-days: 14
