@@ -741,6 +741,7 @@ jobs:
           set -euo pipefail
           PYTHON_BIN=$(command -v python || command -v python3)
           "$PYTHON_BIN" - <<'PY'
+          import re
           from pathlib import Path
 
           p = Path("crates/larp-gpu/src/sampler.rs")
@@ -748,12 +749,21 @@ jobs:
           nl = "\r\n" if "\r\n" in raw else "\n"
           norm = raw.replace("\r\n", "\n")
 
+          arm_re = re.compile(r"=>\s*(Self|AutoCurve)::Rr(\s*,)")
+          norm, n = arm_re.subn(r"=> \1::Nvidia\2", norm)
+          if n != 1:
+              lines = [
+                  f"{i+1}: {line}"
+                  for i, line in enumerate(norm.splitlines())
+                  if any(k in line for k in ("AutoCurve", "Rr", "nyquist", "rr_selected", "startup_curve", "auto_curve"))
+              ]
+              raise AssertionError(
+                  f"Expected 1 match for '=> (Self|AutoCurve)::Rr,' in {p}, found {n}.\n"
+                  + "\n".join(lines[:40])
+              )
+
           old_enum = "enum AutoCurve {"
-          old_arm = "            (false, false, true, _) => Self::Rr,"
-          assert norm.count(old_arm) == 1, f"Expected 1 match for AutoCurve::Rr arm in {p}, found {norm.count(old_arm)}"
-          norm = norm.replace(old_arm, "            (false, false, true, _) => Self::Nvidia,", 1)
-          if "#[allow(dead_code)]\nenum AutoCurve {" not in norm:
-              assert norm.count(old_enum) == 1, f"Expected 1 match for '{old_enum}' in {p}"
+          if "#[allow(dead_code)]\nenum AutoCurve {" not in norm and old_enum in norm:
               norm = norm.replace(old_enum, "#[allow(dead_code)]\nenum AutoCurve {", 1)
 
           p.write_text(norm.replace("\n", nl), encoding="utf-8")
