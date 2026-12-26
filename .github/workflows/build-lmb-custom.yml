@@ -35,10 +35,6 @@ on:
         description: "Backport z v0.9.1: local shadow denoiser /9 + cascade cull (code.rs) + woda 21:9 (indirect.rs)"
         type: boolean
         default: true
-      apply_v091_sampler_bias:
-        description: "Backport z v0.9.1: NVIDIA DLSS mip bias pod RR (sampler.rs - jednorazowa przebudowa cache PSO)"
-        type: boolean
-        default: false
       target_cpu:
         description: "Docelowa architektura CPU (znver4 = 7500F, znver5 = 9800X3D)"
         type: choice
@@ -733,44 +729,6 @@ jobs:
           PY
           git diff -- crates/larp-gpu/src/indirect.rs
 
-      - name: Apply v0.9.1 sampler.rs DLSS-RR mip bias backport
-        if: ${{ inputs.apply_v091_sampler_bias }}
-        working-directory: lmb-src
-        shell: bash
-        run: |
-          set -euo pipefail
-          PYTHON_BIN=$(command -v python || command -v python3)
-          "$PYTHON_BIN" - <<'PY'
-          import re
-          from pathlib import Path
-
-          p = Path("crates/larp-gpu/src/sampler.rs")
-          raw = p.read_text(encoding="utf-8")
-          nl = "\r\n" if "\r\n" in raw else "\n"
-          norm = raw.replace("\r\n", "\n")
-
-          arm_re = re.compile(r"=>\s*(Self|AutoCurve)::Rr(\s*,)")
-          norm, n = arm_re.subn(r"=> \1::Nvidia\2", norm)
-          if n != 1:
-              lines = [
-                  f"{i+1}: {line}"
-                  for i, line in enumerate(norm.splitlines())
-                  if any(k in line for k in ("AutoCurve", "Rr", "nyquist", "rr_selected", "startup_curve", "auto_curve"))
-              ]
-              raise AssertionError(
-                  f"Expected 1 match for '=> (Self|AutoCurve)::Rr,' in {p}, found {n}.\n"
-                  + "\n".join(lines[:40])
-              )
-
-          old_enum = "enum AutoCurve {"
-          if "#[allow(dead_code)]\nenum AutoCurve {" not in norm and old_enum in norm:
-              norm = norm.replace(old_enum, "#[allow(dead_code)]\nenum AutoCurve {", 1)
-
-          p.write_text(norm.replace("\n", nl), encoding="utf-8")
-          print("Backported v0.9.1 DLSS-RR NVIDIA mip bias curve into sampler.rs")
-          PY
-          git diff -- crates/larp-gpu/src/sampler.rs
-
       - name: Show applied changes
         working-directory: lmb-src
         shell: bash
@@ -850,7 +808,6 @@ jobs:
           beer_ssr_fix=${{ inputs.apply_beer_ssr_fix }}
           flicker_patch1=${{ inputs.apply_flicker_patch1 }}
           v091_shader_backports=${{ inputs.apply_v091_shader_backports }}
-          v091_sampler_bias=${{ inputs.apply_v091_sampler_bias }}
           target_cpu=${{ inputs.target_cpu }}
           output_name=$OUT_NAME
           EOF
