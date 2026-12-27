@@ -1,0 +1,340 @@
+name: Build Tequila (Multi-PR + Native / Classic / Full)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baza w recompdev/tequila: main, tag (np. v0.7.2), commit (np. 207a096) lub PR jako baza (np. pull/171/head)"
+        type: string
+        default: "main"
+      pr_numbers:
+        description: "Numery PR z recompdev/tequila do nalozenia (po przecinku lub spacji, np. 133; puste = pomin)"
+        type: string
+        default: "133"
+      build_mode:
+        description: "Co zbudowac (native-only = najszybsze dla PR-ow Native, full-release = cala paczka przez build-release.ps1)"
+        type: choice
+        default: "native-only"
+        options:
+          - native-only
+          - engine-both
+          - classic-only
+          - full-release
+      exclude_launcher_in_prs:
+        description: "Pomin zmiany w launcher/ przy nakladaniu PR (przydatne w trybie native-only / engine-both)"
+        type: boolean
+        default: false
+      run_native_tests:
+        description: "Uruchom testy jednostkowe PR #133 (larp-game + tequila-input) przed buildem"
+        type: boolean
+        default: false
+      target_cpu:
+        description: "Docelowa architektura CPU (znver4 = Ryzen 7000, x86-64-v3 = uniwersalne AVX2, znver5 = Ryzen 9000)"
+        type: choice
+        default: "znver4"
+        options:
+          - znver4
+          - x86-64-v3
+          - znver5
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout recompdev/tequila
+        uses: actions/checkout@v4
+        with:
+          repository: recompdev/tequila
+          path: tequila-src
+          fetch-depth: 0
+
+      - name: Checkout target base_ref
+        working-directory: tequila-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_REF=$(printf '%s' "${{ inputs.base_ref }}" | tr -d '[:space:]')
+          if [ -z "$RAW_REF" ]; then
+            RAW_REF="main"
+          fi
+
+          git fetch origin --tags
+
+          if [[ "$RAW_REF" =~ ^(refs/)?pull/([0-9]+)/head$ ]]; then
+            PR_BASE="${BASH_REMATCH[2]}"
+            echo "=== Pobieranie PR #${PR_BASE} jako bazy ==="
+            git fetch origin "refs/pull/${PR_BASE}/head:refs/heads/base-pr-${PR_BASE}"
+            git checkout "base-pr-${PR_BASE}"
+          elif git rev-parse --verify --quiet "refs/tags/${RAW_REF}" >/dev/null; then
+            git checkout "refs/tags/${RAW_REF}"
+          elif git rev-parse --verify --quiet "refs/remotes/origin/${RAW_REF}" >/dev/null; then
+            git checkout -B "base-branch" "refs/remotes/origin/${RAW_REF}"
+          else
+            git checkout "$RAW_REF"
+          fi
+
+          RESOLVED_SHA=$(git rev-parse --short HEAD)
+          SAFE_BASE=$(printf '%s' "$RAW_REF" | tr '/:@ ' '----' | tr -cd 'A-Za-z0-9._-')
+          echo "BASE_REF_SAFE=${SAFE_BASE}" >> "$GITHUB_ENV"
+          echo "BASE_SHA=${RESOLVED_SHA}" >> "$GITHUB_ENV"
+          echo "=== Aktywna baza ==="
+          git log -1 --oneline --decorate
+
+      - name: Apply PR patches
+        working-directory: tequila-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PR_CLEAN=$(printf '%s' "${{ inputs.pr_numbers }}" | tr ',;#' '   ')
+          read -ra PRS <<< "$PR_CLEAN" || true
+
+          if [ "${#PRS[@]}" -eq 0 ]; then
+            echo "Brak numerow PR - pomijam nakladanie PR."
+            echo "PR_TAG=none" >> "$GITHUB_ENV"
+            echo "PR_NORMALIZED=none" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          EXCLUDES=(--exclude='docs/*' --exclude='CHANGELOG.md' --exclude='ATTRIBUTION.md')
+          if [ "${{ inputs.exclude_launcher_in_prs }}" = "true" ]; then
+            EXCLUDES+=(--exclude='launcher/*')
+          fi
+
+          for PR_NUM in "${PRS[@]}"; do
+            if [[ ! "$PR_NUM" =~ ^[0-9]+$ ]]; then
+              echo "::error::Niepoprawny numer PR: '$PR_NUM'. Podaj same liczby oddzielone przecinkiem lub spacja."
+              exit 1
+            fi
+
+            echo "=== Pobieranie i nakladanie PR #${PR_NUM} ==="
+            curl -fsSL "https://github.com/recompdev/tequila/pull/${PR_NUM}.diff" -o "../pr-${PR_NUM}.diff"
+
+            if git apply --reverse --check --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" "../pr-${PR_NUM}.diff" 2>/dev/null; then
+              echo "PR #${PR_NUM} jest juz zawarty w bazie - pomijam."
+            elif git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" --check "../pr-${PR_NUM}.diff"; then
+              git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" "../pr-${PR_NUM}.diff"
+            elif git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" -C2 --check "../pr-${PR_NUM}.diff"; then
+              echo "Standard apply failed for PR #${PR_NUM}, applying with -C2..."
+              git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" -C2 "../pr-${PR_NUM}.diff"
+            else
+              echo "Direct apply failed for PR #${PR_NUM}, trying --3way..."
+              if ! git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" --3way "../pr-${PR_NUM}.diff"; then
+                echo "::error::Nie udalo sie nalozyc PR #${PR_NUM} (konflikt 3-way lub blad git apply):"
+                git diff --name-only --diff-filter=U | while IFS= read -r f; do
+                  echo "=== Konflikt w pliku: $f ==="
+                  grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
+                done
+                exit 1
+              fi
+            fi
+
+            git add -A
+          done
+
+          PR_TAG=$(IFS=-; echo "${PRS[*]}")
+          PR_NORMALIZED=$(IFS=,; echo "${PRS[*]}")
+          echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
+          echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
+
+      - name: Show applied changes
+        working-directory: tequila-src
+        shell: bash
+        run: |
+          git status --short
+          git diff HEAD --stat
+
+      - name: Setup Rust toolchain
+        working-directory: tequila-src
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Setup Node.js & pnpm (full-release only)
+        if: ${{ inputs.build_mode == 'full-release' }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22 (full-release only)
+        if: ${{ inputs.build_mode == 'full-release' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tequila-src -> target
+            tequila-src/native -> target
+          key: tequila-${{ env.BASE_REF_SAFE }}-${{ inputs.build_mode }}-${{ inputs.target_cpu }}
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Run native unit tests (optional)
+        if: ${{ inputs.run_native_tests }}
+        working-directory: tequila-src/native
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msvcDir = Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
+          $linkExe = Join-Path $msvcDir "link.exe"
+          $env:PATH = "$msvcDir;$env:PATH"
+          $env:CC = "cl.exe"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkExe
+          cargo test --locked --target x86_64-pc-windows-msvc -p larp-game -p tequila-input --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Tequila (native-only / classic-only / engine-both)
+        if: ${{ inputs.build_mode != 'full-release' }}
+        working-directory: tequila-src
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu }}"
+          CARGO_TERM_COLOR: always
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msvcDir = Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
+          $linkExe = Join-Path $msvcDir "link.exe"
+          if (-not (Test-Path $linkExe)) {
+            throw "MSVC link.exe not found in $msvcDir"
+          }
+          $env:PATH = "$msvcDir;$env:PATH"
+          $env:CC = "cl.exe"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkExe
+          Write-Host "MSVC dir: $msvcDir"
+          Write-Host "cl.exe:   $((Get-Command cl.exe).Source)"
+          Write-Host "link.exe: $((Get-Command link.exe).Source)"
+
+          $mode = "${{ inputs.build_mode }}"
+
+          if ($mode -eq "native-only" -or $mode -eq "engine-both") {
+            Write-Host "=== Building native/ workspace ==="
+            Push-Location native
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
+          }
+
+          if ($mode -eq "classic-only" -or $mode -eq "engine-both") {
+            Write-Host "=== Building classic tequila.exe ==="
+            cargo build --release --locked --target x86_64-pc-windows-msvc -p larp --bin tequila
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Tequila full release package (scripts/build-release.ps1)
+        if: ${{ inputs.build_mode == 'full-release' }}
+        working-directory: tequila-src
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu }}"
+          CARGO_TERM_COLOR: always
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msvcDir = Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
+          $linkExe = Join-Path $msvcDir "link.exe"
+          $env:PATH = "$msvcDir;$env:PATH"
+          $env:CC = "cl.exe"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkExe
+
+          $scriptPath = ".\scripts\build-release.ps1"
+          if (-not (Test-Path $scriptPath)) {
+            throw "Nie znaleziono $scriptPath w bazie ${{ inputs.base_ref }}."
+          }
+
+          $params = (Get-Command $scriptPath).Parameters
+          if ($params.ContainsKey("SkipInstaller")) {
+            & $scriptPath -SkipInstaller
+          } else {
+            & $scriptPath
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package binaries and metadata
+        working-directory: tequila-src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path (Split-Path -Parent (Get-Location)) "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $mode = "${{ inputs.build_mode }}"
+          $copied = 0
+
+          if ($mode -eq "native-only" -or $mode -eq "engine-both") {
+            $nativeRel = "native\target\x86_64-pc-windows-msvc\release"
+            $nativeOut = Join-Path $distDir "native"
+            New-Item -ItemType Directory -Force -Path $nativeOut | Out-Null
+            Get-ChildItem -Path $nativeRel -File -ErrorAction Stop |
+              Where-Object { $_.Extension -in @(".exe", ".dll") } |
+              ForEach-Object {
+                Copy-Item $_.FullName -Destination $nativeOut -Force
+                $copied++
+              }
+          }
+
+          if ($mode -eq "classic-only" -or $mode -eq "engine-both") {
+            $classicBin = "target\x86_64-pc-windows-msvc\release\tequila.exe"
+            if (-not (Test-Path $classicBin)) {
+              throw "Nie znaleziono $classicBin"
+            }
+            Copy-Item $classicBin -Destination (Join-Path $distDir "tequila.exe") -Force
+            $copied++
+          }
+
+          if ($mode -eq "full-release") {
+            $found = @()
+            foreach ($cand in @("dist", "release", "out", "build")) {
+              if (Test-Path $cand) {
+                $found += Get-ChildItem -Path $cand -Recurse -File |
+                  Where-Object { $_.Extension -in @(".zip", ".exe", ".dll") }
+              }
+            }
+            if ($found.Count -eq 0) {
+              $found = Get-ChildItem -Path . -File -Filter "*.zip"
+            }
+            foreach ($f in $found) {
+              Copy-Item $f.FullName -Destination $distDir -Force
+              $copied++
+            }
+          }
+
+          if ($copied -eq 0) {
+            throw "Nie znaleziono zadnych zbudowanych plikow do spakowania dla trybu $mode."
+          }
+
+          $hashes = Get-ChildItem -Path $distDir -Recurse -File |
+            Sort-Object FullName |
+            ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+              $rel = $_.FullName.Substring($distDir.Length + 1).Replace("\", "/")
+              "$h  $rel"
+            }
+          Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Value $hashes -Encoding ascii
+
+          @"
+          repository=recompdev/tequila
+          base_ref=${{ inputs.base_ref }}
+          base_sha=${env:BASE_SHA}
+          pr_numbers=${env:PR_NORMALIZED}
+          build_mode=${{ inputs.build_mode }}
+          target_cpu=${{ inputs.target_cpu }}
+          "@ | Set-Content -Path (Join-Path $distDir "BUILD_INFO.txt") -Encoding ascii
+
+          Get-ChildItem -Path $distDir -Recurse -File | Select-Object FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tequila-${{ env.BASE_REF_SAFE }}-pr${{ env.PR_TAG }}-${{ inputs.build_mode }}-${{ inputs.target_cpu }}
+          path: dist/
+          retention-days: 14
