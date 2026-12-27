@@ -1,4 +1,4 @@
-name: Build Tequila (Multi-PR + Native / Classic / Full)
+name: Build Tequila (Multi-PR + Native / Classic / Launcher / Full)
 
 on:
   workflow_dispatch:
@@ -6,20 +6,26 @@ on:
       base_ref:
         description: "Baza w recompdev/tequila: main, tag (np. v0.7.2), commit (np. 207a096) lub PR jako baza (np. pull/171/head)"
         type: string
-        default: "main"
+        default: "pull/171/head"
       pr_numbers:
         description: "Numery PR z recompdev/tequila do nalozenia (po przecinku lub spacji, np. 133; puste = pomin)"
         type: string
         default: "133"
       build_mode:
-        description: "Co zbudowac (native-only = najszybsze dla PR-ow Native, full-release = cala paczka przez build-release.ps1)"
+        description: "Co zbudowac (launcher-only = samo tequila-launcher.exe, engine-and-launcher = caly silnik + launcher bez D3D12Core)"
         type: choice
-        default: "native-only"
+        default: "launcher-only"
         options:
+          - launcher-only
+          - engine-and-launcher
           - native-only
           - engine-both
           - classic-only
           - full-release
+      apply_quick_play_arg:
+        description: "Dodaj obsluge argumentu --play (bezokienkowy Quick Play jak w VODKA) do tequila-launcher.exe"
+        type: boolean
+        default: true
       exclude_launcher_in_prs:
         description: "Pomin zmiany w launcher/ przy nakladaniu PR (przydatne w trybie native-only / engine-both)"
         type: boolean
@@ -138,6 +144,69 @@ jobs:
           echo "PR_TAG=$PR_TAG" >> "$GITHUB_ENV"
           echo "PR_NORMALIZED=$PR_NORMALIZED" >> "$GITHUB_ENV"
 
+      - name: Apply --play Quick Play patch (launcher/src-tauri/src/main.rs)
+        if: ${{ inputs.apply_quick_play_arg && (inputs.build_mode == 'launcher-only' || inputs.build_mode == 'engine-and-launcher' || inputs.build_mode == 'full-release') }}
+        working-directory: tequila-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=$(command -v python || command -v python3)
+          "$PYTHON_BIN" - <<'PY'
+          import textwrap
+          from pathlib import Path
+
+          p = Path("launcher/src-tauri/src/main.rs")
+          raw = p.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in raw else "\n"
+          norm = raw.replace("\r\n", "\n")
+
+          if '"--play"' in norm:
+              print("Obsluga --play jest juz obecna w launcher/src-tauri/src/main.rs - pomijam.")
+          else:
+              anchor = "            let window = &app.config().app.windows[0];"
+              cnt = norm.count(anchor)
+              assert cnt == 1, f"Oczekiwano 1 dopasowania '{anchor}' w {p}, znaleziono {cnt}"
+
+              snippet = textwrap.indent(textwrap.dedent("""\
+                  let quick_play = std::env::args_os()
+                      .skip(1)
+                      .any(|arg| arg.to_str().is_some_and(|s| s.eq_ignore_ascii_case("--play")));
+                  if quick_play && !native::running() {
+                      let state = app.state::<Launcher>().inner().clone();
+                      if let Ok(config) = Config::load(&state.base) {
+                          if state
+                              .runner
+                              .start(
+                                  app.handle().clone(),
+                                  &state.base,
+                                  config,
+                                  process::Kind::Play,
+                                  Values::default(),
+                                  false,
+                              )
+                              .is_ok()
+                          {
+                              let handle = app.handle().clone();
+                              std::thread::spawn(move || {
+                                  std::thread::sleep(std::time::Duration::from_secs(2));
+                                  while state.runner.busy() || native::running() {
+                                      std::thread::sleep(std::time::Duration::from_millis(500));
+                                  }
+                                  state.discord.shutdown();
+                                  handle.exit(0);
+                              });
+                              return Ok(());
+                          }
+                      }
+                  }
+              """), " " * 12)
+
+              norm = norm.replace(anchor, snippet + anchor, 1)
+              p.write_text(norm.replace("\n", nl), encoding="utf-8")
+              print("Nalozono patch --play (Quick Play) w launcher/src-tauri/src/main.rs")
+          PY
+          git diff -- launcher/src-tauri/src/main.rs
+
       - name: Show applied changes
         working-directory: tequila-src
         shell: bash
@@ -154,17 +223,26 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Setup Node.js & pnpm (full-release only)
-        if: ${{ inputs.build_mode == 'full-release' }}
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Setup Node.js 22 (full-release only)
-        if: ${{ inputs.build_mode == 'full-release' }}
+      - name: Setup Node.js 22 (launcher builds)
+        if: ${{ inputs.build_mode == 'launcher-only' || inputs.build_mode == 'engine-and-launcher' || inputs.build_mode == 'full-release' }}
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Setup pnpm (launcher builds)
+        if: ${{ inputs.build_mode == 'launcher-only' || inputs.build_mode == 'engine-and-launcher' || inputs.build_mode == 'full-release' }}
+        working-directory: tequila-src/launcher
+        shell: bash
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          if grep -q '"packageManager"' package.json 2>/dev/null; then
+            corepack enable
+          else
+            npm install -g pnpm@11
+          fi
+          pnpm --version
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -172,6 +250,7 @@ jobs:
           workspaces: |
             tequila-src -> target
             tequila-src/native -> target
+            tequila-src/launcher/src-tauri -> target
           key: tequila-${{ env.BASE_REF_SAFE }}-${{ inputs.build_mode }}-${{ inputs.target_cpu }}
 
       - name: Setup MSVC developer environment
@@ -193,7 +272,7 @@ jobs:
           cargo test --locked --target x86_64-pc-windows-msvc -p larp-game -p tequila-input --lib -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Tequila (native-only / classic-only / engine-both)
+      - name: Build Tequila (selected components)
         if: ${{ inputs.build_mode != 'full-release' }}
         working-directory: tequila-src
         shell: pwsh
@@ -216,7 +295,7 @@ jobs:
 
           $mode = "${{ inputs.build_mode }}"
 
-          if ($mode -eq "native-only" -or $mode -eq "engine-both") {
+          if ($mode -eq "native-only" -or $mode -eq "engine-both" -or $mode -eq "engine-and-launcher") {
             Write-Host "=== Building native/ workspace ==="
             Push-Location native
             cargo build --release --locked --target x86_64-pc-windows-msvc
@@ -225,10 +304,32 @@ jobs:
             if ($code -ne 0) { exit $code }
           }
 
-          if ($mode -eq "classic-only" -or $mode -eq "engine-both") {
+          if ($mode -eq "classic-only" -or $mode -eq "engine-both" -or $mode -eq "engine-and-launcher") {
             Write-Host "=== Building classic tequila.exe ==="
             cargo build --release --locked --target x86_64-pc-windows-msvc -p larp --bin tequila
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          if ($mode -eq "launcher-only" -or $mode -eq "engine-and-launcher") {
+            Write-Host "=== Building launcher frontend (pnpm build) ==="
+            Push-Location launcher
+            pnpm install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "frozen-lockfile failed, retrying pnpm install..."
+              pnpm install
+              if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+            }
+            pnpm build
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
+
+            Write-Host "=== Building tequila-launcher.exe ==="
+            Push-Location launcher\src-tauri
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
           }
 
       - name: Build Tequila full release package (scripts/build-release.ps1)
@@ -246,6 +347,27 @@ jobs:
           $env:CC = "cl.exe"
           $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkExe
 
+          $d3dDir = Join-Path (Get-Location) "D3D12"
+          if (-not (Test-Path (Join-Path $d3dDir "D3D12Core.dll"))) {
+            Write-Host "=== Pobieranie Microsoft.Direct3D.D3D12 1.620.2 z NuGet ==="
+            $nupkgZip = Join-Path $env:RUNNER_TEMP "agility-1.620.2.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "agility-1.620.2"
+            Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg" -OutFile $nupkgZip
+            Expand-Archive -Path $nupkgZip -DestinationPath $extractDir -Force
+
+            $coreDll = Get-ChildItem -Path $extractDir -Recurse -Filter "D3D12Core.dll" |
+              Where-Object { $_.FullName -match '[/\\]x64[/\\]' } |
+              Select-Object -First 1
+            if (-not $coreDll) { throw "Nie znaleziono x64 D3D12Core.dll w paczce NuGet." }
+
+            $license = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE*.txt" | Select-Object -First 1
+            if (-not $license) { throw "Nie znaleziono LICENSE.txt w paczce NuGet." }
+
+            New-Item -ItemType Directory -Force -Path $d3dDir | Out-Null
+            Copy-Item $coreDll.FullName -Destination (Join-Path $d3dDir "D3D12Core.dll") -Force
+            Copy-Item $license.FullName -Destination (Join-Path $d3dDir "LICENSE.txt") -Force
+          }
+
           $scriptPath = ".\scripts\build-release.ps1"
           if (-not (Test-Path $scriptPath)) {
             throw "Nie znaleziono $scriptPath w bazie ${{ inputs.base_ref }}."
@@ -253,12 +375,8 @@ jobs:
 
           $params = (Get-Command $scriptPath).Parameters
           $buildArgs = @{}
-          if ($params.ContainsKey("SkipInstaller")) {
-            $buildArgs["SkipInstaller"] = $true
-          }
-          if ($params.ContainsKey("AllowDirty")) {
-            $buildArgs["AllowDirty"] = $true
-          }
+          if ($params.ContainsKey("SkipInstaller")) { $buildArgs["SkipInstaller"] = $true }
+          if ($params.ContainsKey("AllowDirty")) { $buildArgs["AllowDirty"] = $true }
           & $scriptPath @buildArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -273,7 +391,7 @@ jobs:
           $mode = "${{ inputs.build_mode }}"
           $copied = 0
 
-          if ($mode -eq "native-only" -or $mode -eq "engine-both") {
+          if ($mode -eq "native-only" -or $mode -eq "engine-both" -or $mode -eq "engine-and-launcher") {
             $nativeRel = "native\target\x86_64-pc-windows-msvc\release"
             $nativeOut = Join-Path $distDir "native"
             New-Item -ItemType Directory -Force -Path $nativeOut | Out-Null
@@ -285,12 +403,17 @@ jobs:
               }
           }
 
-          if ($mode -eq "classic-only" -or $mode -eq "engine-both") {
+          if ($mode -eq "classic-only" -or $mode -eq "engine-both" -or $mode -eq "engine-and-launcher") {
             $classicBin = "target\x86_64-pc-windows-msvc\release\tequila.exe"
-            if (-not (Test-Path $classicBin)) {
-              throw "Nie znaleziono $classicBin"
-            }
+            if (-not (Test-Path $classicBin)) { throw "Nie znaleziono $classicBin" }
             Copy-Item $classicBin -Destination (Join-Path $distDir "tequila.exe") -Force
+            $copied++
+          }
+
+          if ($mode -eq "launcher-only" -or $mode -eq "engine-and-launcher") {
+            $launcherBin = "launcher\src-tauri\target\x86_64-pc-windows-msvc\release\tequila-launcher.exe"
+            if (-not (Test-Path $launcherBin)) { throw "Nie znaleziono $launcherBin" }
+            Copy-Item $launcherBin -Destination (Join-Path $distDir "tequila-launcher.exe") -Force
             $copied++
           }
 
@@ -330,6 +453,7 @@ jobs:
           base_sha=${env:BASE_SHA}
           pr_numbers=${env:PR_NORMALIZED}
           build_mode=${{ inputs.build_mode }}
+          quick_play_arg=${{ inputs.apply_quick_play_arg }}
           target_cpu=${{ inputs.target_cpu }}
           "@ | Set-Content -Path (Join-Path $distDir "BUILD_INFO.txt") -Encoding ascii
 
