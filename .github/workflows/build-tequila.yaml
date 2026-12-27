@@ -252,11 +252,14 @@ jobs:
           }
 
           $params = (Get-Command $scriptPath).Parameters
+          $buildArgs = @{}
           if ($params.ContainsKey("SkipInstaller")) {
-            & $scriptPath -SkipInstaller
-          } else {
-            & $scriptPath
+            $buildArgs["SkipInstaller"] = $true
           }
+          if ($params.ContainsKey("AllowDirty")) {
+            $buildArgs["AllowDirty"] = $true
+          }
+          & $scriptPath @buildArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package binaries and metadata
