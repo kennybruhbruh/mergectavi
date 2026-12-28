@@ -25,28 +25,19 @@ jobs:
           ref: ${{ inputs.ref }}
           path: hdr-larp-src
 
-      - name: Checkout ReShade headers (v6.6.0)
+      - name: Checkout ReShade headers (latest / API v20)
         uses: actions/checkout@v4
         with:
           repository: crosire/reshade
-          ref: v6.6.0
           path: deps/reshade
 
-      - name: Checkout ImGui headers (v1.92.2)
+      - name: Checkout ImGui headers (docking)
         uses: actions/checkout@v4
         with:
           repository: ocornut/imgui
-          ref: v1.92.2
+          ref: docking
           path: deps/imgui
-
-      - name: Sync ImGui version define with ReShade header
-        shell: bash
-        run: |
-          set -euo pipefail
-          REQ_VER=$(grep -oE 'IMGUI_VERSION_NUM\s*!=\s*[0-9]+' deps/reshade/include/reshade_overlay.hpp | grep -oE '[0-9]+' | head -n1)
-          test -n "$REQ_VER"
-          sed -i -E "s/(#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+)[0-9]+/\1${REQ_VER}/" deps/imgui/imgui.h
-          grep "IMGUI_VERSION_NUM" deps/imgui/imgui.h
+          fetch-depth: 50
 
       - name: Apply PS_Composite diagnostic patch
         if: ${{ inputs.apply_diag_patch }}
