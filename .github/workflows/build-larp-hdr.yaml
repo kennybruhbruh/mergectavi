@@ -1,14 +1,14 @@
-name: Build larp-hdr.addon64 (RenoDX)
+name: Build larp-hdr.addon64
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Galaz, tag lub commit w sov87/hdr-larp (np. main lub v1.6.0)"
+        description: "Branch, tag lub commit w sov87/hdr-larp"
         type: string
         default: "main"
       apply_diag_patch:
-        description: "Dodaj logowanie odrzuconych PS_Composite w ReShade.log (diagnostyka Tequila Native)"
+        description: "Dodaj logowanie odrzuconych PS_Composite w ReShade.log"
         type: boolean
         default: true
 
@@ -18,135 +18,127 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Clean deps directories
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($d in @("hdr-larp-src", "deps", "dist")) {
-            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
-          }
-
-      - name: Checkout sov87/hdr-larp
+      - name: Checkout hdr-larp
         uses: actions/checkout@v4
         with:
           repository: sov87/hdr-larp
           ref: ${{ inputs.ref }}
-          path: hdr-larp-src
-
-      - name: Checkout ReShade headers (API v20)
-        uses: actions/checkout@v4
-        with:
-          repository: crosire/reshade
-          path: deps/reshade
-          fetch-depth: 1
-
-      - name: Checkout ImGui headers (docking)
-        uses: actions/checkout@v4
-        with:
-          repository: ocornut/imgui
-          ref: docking
-          path: deps/imgui
-          fetch-depth: 200
-
-      - name: Match ImGui version to ReShade header
-        shell: bash
-        run: |
-          set -euo pipefail
-          REQ_VER=$(grep -oE 'IMGUI_VERSION_NUM\s*!=\s*[0-9]+' deps/reshade/include/reshade_overlay.hpp | grep -oE '[0-9]+' | head -n1)
-          test -n "$REQ_VER"
-          echo "ReShade wymaga IMGUI_VERSION_NUM=${REQ_VER}"
-
-          CUR_VER=$(grep -oE '#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+[0-9]+' deps/imgui/imgui.h | grep -oE '[0-9]+' | head -n1 || true)
-          echo "Aktualny imgui.h ma IMGUI_VERSION_NUM=${CUR_VER}"
-
-          if [ "$CUR_VER" != "$REQ_VER" ]; then
-            COMMIT=$(git -C deps/imgui log -n 200 -S "IMGUI_VERSION_NUM ${REQ_VER}" --format="%H" -- imgui.h | head -n1 || true)
-            if [ -n "$COMMIT" ]; then
-              echo "Przelaczam imgui.h na commit ${COMMIT}"
-              git -C deps/imgui checkout "$COMMIT" -- .
-            else
-              echo "Brak commita w plytkiej historii; pobieram imgui.h z docking przez GitHub API/raw..."
-              curl -fsSL "https://raw.githubusercontent.com/ocornut/imgui/docking/imgui.h" -o deps/imgui/imgui.h
-              curl -fsSL "https://raw.githubusercontent.com/ocornut/imgui/docking/imconfig.h" -o deps/imgui/imconfig.h || true
-              NEW_VER=$(grep -oE '#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+[0-9]+' deps/imgui/imgui.h | grep -oE '[0-9]+' | head -n1 || true)
-              echo "Po pobraniu imgui.h ma IMGUI_VERSION_NUM=${NEW_VER}"
-              test "$NEW_VER" = "$REQ_VER"
-            fi
-          fi
+          path: repo
+          submodules: recursive
 
       - name: Apply PS_Composite diagnostic patch
         if: ${{ inputs.apply_diag_patch }}
-        working-directory: hdr-larp-src
-        shell: bash
+        working-directory: repo
+        shell: pwsh
         run: |
-          set -euo pipefail
-          PYTHON_BIN=$(command -v python || command -v python3)
-          "$PYTHON_BIN" - <<'PY'
-          from pathlib import Path
+          $ErrorActionPreference = "Stop"
+          $path = "src/larp_hdr_addon.cpp"
+          if (-not (Test-Path $path)) { throw "Brak $path" }
 
-          p = Path("src/larp_hdr_addon.cpp")
-          raw = p.read_text(encoding="utf-8")
-          nl = "\r\n" if "\r\n" in raw else "\n"
-          norm = raw.replace("\r\n", "\n")
+          $content = Get-Content -Raw -Path $path
+          if ($content -notmatch "PS_Composite DXBC matched but DXIL rejected") {
+            $anchor = "                             dx.heap_view_slot);"
+            $idx = $content.IndexOf($anchor)
+            if ($idx -lt 0) { throw "Nie znaleziono anchoru w $path" }
 
-          if "PS_Composite DXBC matched but DXIL rejected" in norm:
-              print("Patch diagnostyczny jest juz nalozony.")
-          else:
-              anchor = '                             dx.heap_view_slot);\n                }'
-              cnt = norm.count(anchor)
-              assert cnt == 1, f"Nie znaleziono unikalnego anchoru w {p} (znaleziono: {cnt})"
+            $lineEnd = $content.IndexOf("`n", $idx)
+            if ($lineEnd -lt 0) { throw "Nie znaleziono konca linii po anchorze" }
 
-              replacement = (
-                  '                             dx.heap_view_slot);\n'
-                  '                } else {\n'
-                  '                    log_warn("PS_Composite DXBC matched but DXIL rejected (size=%zu, hash=0x%016llX, parsed=%u, vk_cb128=%u, vk_s2=%u, vodka_3d_mask=0x%08X, s3=%u%u, t252=%u, s2cbv=%u, s4=%u, rh=%u, hv=%u)",\n'
-                  '                             sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)),\n'
-                  '                             dx.parsed ? 1u : 0u,\n'
-                  '                             dx.has_vk_cb128 ? 1u : 0u, dx.has_vk_space2 ? 1u : 0u,\n'
-                  '                             dx.vodka_3d_mask,\n'
-                  '                             dx.has_space3_a ? 1u : 0u, dx.has_space3_b ? 1u : 0u,\n'
-                  '                             dx.has_t252 ? 1u : 0u,\n'
-                  '                             dx.has_lmb_space2_cbv ? 1u : 0u, dx.has_lmb_space4 ? 1u : 0u,\n'
-                  '                             dx.uses_resource_heap ? 1u : 0u,\n'
-                  '                             dx.heap_view_slot);\n'
-                  '                }'
-              )
-              norm = norm.replace(anchor, replacement, 1)
-              p.write_text(norm.replace("\n", nl), encoding="utf-8")
-              print("Nalozono patch diagnostyczny na src/larp_hdr_addon.cpp")
-          PY
-          git diff -- src/larp_hdr_addon.cpp
+            $patch = "`n                } else {`n" +
+              '                    log_warn("PS_Composite DXBC matched but DXIL rejected (size=%zu, hash=0x%016llX, parsed=%u, vk_cb128=%u, vk_s2=%u, vodka_3d_mask=0x%08X, s3=%u%u, t252=%u, s2cbv=%u, s4=%u, rh=%u, hv=%u)",' + "`n" +
+              "                             sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)),`n" +
+              "                             dx.parsed ? 1u : 0u,`n" +
+              "                             dx.has_vk_cb128 ? 1u : 0u, dx.has_vk_space2 ? 1u : 0u,`n" +
+              "                             dx.vodka_3d_mask,`n" +
+              "                             dx.has_space3_a ? 1u : 0u, dx.has_space3_b ? 1u : 0u,`n" +
+              "                             dx.has_t252 ? 1u : 0u,`n" +
+              "                             dx.has_lmb_space2_cbv ? 1u : 0u, dx.has_lmb_space4 ? 1u : 0u,`n" +
+              "                             dx.uses_resource_heap ? 1u : 0u,`n" +
+              "                             dx.heap_view_slot);`n" +
+              "                }"
+
+            $content = $content.Insert($lineEnd + 1, $patch)
+            Set-Content -Path $path -Value $content -NoNewline
+            Write-Host "Nalozono patch diagnostyczny."
+          } else {
+            Write-Host "Patch diagnostyczny juz obecny."
+          }
+
+      - name: Prepare ReShade & ImGui headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $incRoot = Join-Path (Get-Location) "inc_deps"
+          $rsInc = Join-Path $incRoot "reshade"
+          $imguiInc = Join-Path $incRoot "imgui"
+          New-Item -ItemType Directory -Force -Path $rsInc, $imguiInc | Out-Null
+
+          # Najpierw sprawdz czy repo ma juz lokalne naglowki
+          $localRs = Get-ChildItem -Path "repo" -Recurse -Filter "reshade.hpp" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($localRs) {
+            Copy-Item (Join-Path $localRs.DirectoryName "*.hpp") -Destination $rsInc -Force
+            Write-Host "Uzyto lokalnych naglowkow ReShade z: $($localRs.DirectoryName)"
+          } else {
+            # Pobierz API v20 z crosire/reshade (katalog include/)
+            $apiUrl = "https://api.github.com/repos/crosire/reshade/contents/include"
+            $files = Invoke-RestMethod -Headers @{ "User-Agent" = "gh-actions" } -Uri $apiUrl
+            foreach ($f in $files) {
+              if ($f.type -eq "file" -and $f.download_url) {
+                Invoke-WebRequest -Uri $f.download_url -OutFile (Join-Path $rsInc $f.name)
+              }
+            }
+          }
+
+          $overlayHpp = Get-Content -Raw (Join-Path $rsInc "reshade_overlay.hpp")
+          $reqVer = "19310"
+          if ($overlayHpp -match "IMGUI_VERSION_NUM\s*!=\s*(\d+)") {
+            $reqVer = $Matches[1]
+          }
+          Write-Host "Wymagany IMGUI_VERSION_NUM przez reshade_overlay.hpp: $reqVer"
+
+          # Pobierz imgui.h i imconfig.h z galezi docking ocornut/imgui
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/docking/imgui.h" -OutFile (Join-Path $imguiInc "imgui.h")
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/docking/imconfig.h" -OutFile (Join-Path $imguiInc "imconfig.h")
+
+          $imguiH = Get-Content -Raw (Join-Path $imguiInc "imgui.h")
+          if ($imguiH -match "#define\s+IMGUI_VERSION_NUM\s+(\d+)") {
+            Write-Host "Pobrany IMGUI_VERSION_NUM: $($Matches[1])"
+          }
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Build larp-hdr.addon64
-        working-directory: hdr-larp-src
+      - name: Compile larp-hdr.addon64
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $outDir = Join-Path (Split-Path -Parent (Get-Location)) "dist"
+          $outDir = Join-Path (Get-Location) "dist"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $args = @(
-            "/nologo", "/std:c++20", "/O2", "/EHsc", "/LD", "/MD",
-            "/Isrc",
-            "/I..\deps\reshade\include",
-            "/I..\deps\imgui",
-            "src\larp_hdr_addon.cpp",
-            "/Fe:$outDir\larp-hdr.addon64",
-            "/link", "dxgi.lib", "d3d12.lib", "user32.lib"
-          )
-          & cl.exe @args
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $src = Join-Path (Get-Location) "repo\src\larp_hdr_addon.cpp"
+          $incRepoSrc = Join-Path (Get-Location) "repo\src"
+          $incRs = Join-Path (Get-Location) "inc_deps\reshade"
+          $incImGui = Join-Path (Get-Location) "inc_deps\imgui"
+          $outDll = Join-Path $outDir "larp-hdr.addon64"
 
-          Get-ChildItem $outDir | Select-Object Name, Length
+          & cl.exe /nologo /std:c++20 /O2 /EHsc /LD /MD `
+            "/I$incRepoSrc" `
+            "/I$incRs" `
+            "/I$incImGui" `
+            "$src" `
+            "/Fe:$outDll" `
+            /link dxgi.lib d3d12.lib user32.lib
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "cl.exe zakonczyl sie kodem $LASTEXITCODE"
+          }
+          Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: larp-hdr-addon64-diag
-          path: dist/
+          name: larp-hdr-addon64
+          path: dist/larp-hdr.addon64
           retention-days: 7
