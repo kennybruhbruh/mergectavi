@@ -73,13 +73,11 @@ jobs:
           $imguiInc = Join-Path $incRoot "imgui"
           New-Item -ItemType Directory -Force -Path $rsInc, $imguiInc | Out-Null
 
-          # Najpierw sprawdz czy repo ma juz lokalne naglowki
           $localRs = Get-ChildItem -Path "repo" -Recurse -Filter "reshade.hpp" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($localRs) {
             Copy-Item (Join-Path $localRs.DirectoryName "*.hpp") -Destination $rsInc -Force
             Write-Host "Uzyto lokalnych naglowkow ReShade z: $($localRs.DirectoryName)"
           } else {
-            # Pobierz API v20 z crosire/reshade (katalog include/)
             $apiUrl = "https://api.github.com/repos/crosire/reshade/contents/include"
             $files = Invoke-RestMethod -Headers @{ "User-Agent" = "gh-actions" } -Uri $apiUrl
             foreach ($f in $files) {
@@ -90,19 +88,68 @@ jobs:
           }
 
           $overlayHpp = Get-Content -Raw (Join-Path $rsInc "reshade_overlay.hpp")
-          $reqVer = "19310"
-          if ($overlayHpp -match "IMGUI_VERSION_NUM\s*!=\s*(\d+)") {
-            $reqVer = $Matches[1]
+          if ($overlayHpp -notmatch "IMGUI_VERSION_NUM\s*!=\s*(\d+)") {
+            throw "Nie udalo sie odczytac wymaganego IMGUI_VERSION_NUM z reshade_overlay.hpp"
           }
-          Write-Host "Wymagany IMGUI_VERSION_NUM przez reshade_overlay.hpp: $reqVer"
+          $reqVer = $Matches[1]
+          Write-Host "Wymagany IMGUI_VERSION_NUM: $reqVer"
 
-          # Pobierz imgui.h i imconfig.h z galezi docking ocornut/imgui
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/docking/imgui.h" -OutFile (Join-Path $imguiInc "imgui.h")
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/docking/imconfig.h" -OutFile (Join-Path $imguiInc "imconfig.h")
+          $imguiVerToTag = @{
+            "19250" = "v1.92.5"
+            "19240" = "v1.92.4"
+            "19230" = "v1.92.3"
+            "19220" = "v1.92.2"
+            "19210" = "v1.92.1"
+            "19200" = "v1.92.0"
+          }
 
-          $imguiH = Get-Content -Raw (Join-Path $imguiInc "imgui.h")
-          if ($imguiH -match "#define\s+IMGUI_VERSION_NUM\s+(\d+)") {
-            Write-Host "Pobrany IMGUI_VERSION_NUM: $($Matches[1])"
+          $downloaded = $false
+          $refsToTry = @()
+          if ($imguiVerToTag.ContainsKey($reqVer)) {
+            $refsToTry += $imguiVerToTag[$reqVer]
+          }
+          $refsToTry += @("docking", "master")
+
+          foreach ($ref in $refsToTry) {
+            try {
+              $hUrl = "https://raw.githubusercontent.com/ocornut/imgui/$ref/imgui.h"
+              $cUrl = "https://raw.githubusercontent.com/ocornut/imgui/$ref/imconfig.h"
+              $hText = (Invoke-WebRequest -Uri $hUrl -UseBasicParsing).Content
+              if ($hText -match "#define\s+IMGUI_VERSION_NUM\s+(\d+)" -and $Matches[1] -eq $reqVer) {
+                Set-Content -Path (Join-Path $imguiInc "imgui.h") -Value $hText -NoNewline
+                try {
+                  Invoke-WebRequest -Uri $cUrl -OutFile (Join-Path $imguiInc "imconfig.h") -UseBasicParsing
+                } catch {}
+                Write-Host "Pobrano zgodny imgui.h ($reqVer) z ref=$ref"
+                $downloaded = $true
+                break
+              }
+            } catch {}
+          }
+
+          if (-not $downloaded) {
+            # Awaryjnie szukaj w ostatnich commitach imgui.h na galezi docking przez GitHub API
+            $commits = Invoke-RestMethod -Headers @{ "User-Agent" = "gh-actions" } `
+              -Uri "https://api.github.com/repos/ocornut/imgui/commits?sha=docking&path=imgui.h&per_page=40"
+            foreach ($c in $commits) {
+              $sha = $c.sha
+              try {
+                $hText = (Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/$sha/imgui.h" -UseBasicParsing).Content
+                if ($hText -match "#define\s+IMGUI_VERSION_NUM\s+(\d+)" -and $Matches[1] -eq $reqVer) {
+                  Set-Content -Path (Join-Path $imguiInc "imgui.h") -Value $hText -NoNewline
+                  try {
+                    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ocornut/imgui/$sha/imconfig.h" -OutFile (Join-Path $imguiInc "imconfig.h") -UseBasicParsing
+                  } catch {}
+                  Write-Host "Pobrano zgodny imgui.h ($reqVer) z commita $sha"
+                  $downloaded = $true
+                  break
+                }
+              } catch {}
+            }
+          }
+
+          if (-not $downloaded) {
+            throw "Nie znaleziono imgui.h o IMGUI_VERSION_NUM=$reqVer (sprawdz w repo sov87/hdr-larp, z jakiego commita ReShade buduje addon)."
           }
 
       - name: Setup MSVC x64
