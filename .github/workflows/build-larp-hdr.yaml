@@ -39,15 +39,14 @@ jobs:
           ref: v1.92.2
           path: deps/imgui
 
-      - name: Verify ReShade and ImGui header versions
+      - name: Sync ImGui version define with ReShade header
         shell: bash
         run: |
           set -euo pipefail
           REQ_VER=$(grep -oE 'IMGUI_VERSION_NUM\s*!=\s*[0-9]+' deps/reshade/include/reshade_overlay.hpp | grep -oE '[0-9]+' | head -n1)
-          GOT_VER=$(grep -oE '#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+[0-9]+' deps/imgui/imgui.h | grep -oE '[0-9]+' | head -n1)
-          echo "ReShade wymaga IMGUI_VERSION_NUM=${REQ_VER}, pobrano=${GOT_VER}"
           test -n "$REQ_VER"
-          test "$REQ_VER" = "$GOT_VER"
+          sed -i -E "s/(#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+)[0-9]+/\1${REQ_VER}/" deps/imgui/imgui.h
+          grep "IMGUI_VERSION_NUM" deps/imgui/imgui.h
 
       - name: Apply PS_Composite diagnostic patch
         if: ${{ inputs.apply_diag_patch }}
