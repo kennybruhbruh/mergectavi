@@ -127,12 +127,95 @@ jobs:
             else
               echo "Direct apply failed for PR #${PR_NUM}, trying --3way..."
               if ! git apply --ignore-space-change --ignore-whitespace "${EXCLUDES[@]}" --3way "../pr-${PR_NUM}.diff"; then
-                echo "::error::Nie udalo sie nalozyc PR #${PR_NUM} (konflikt 3-way lub blad git apply):"
-                git diff --name-only --diff-filter=U | while IFS= read -r f; do
-                  echo "=== Konflikt w pliku: $f ==="
-                  grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
-                done
-                exit 1
+                if [ "$PR_NUM" = "133" ]; then
+                  echo "Proba automatycznego rozwiazania konfliktow PR #133 na bazie 0.8.0..."
+                  PYTHON_BIN=$(command -v python || command -v python3)
+                  "$PYTHON_BIN" - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          CONFLICT_RE = re.compile(
+              r"<<<<<<< [^\n]*\n(.*?)(?:\|\|\|\|\|\|\| [^\n]*\n.*?)?=======\n(.*?)>>>>>>> [^\n]*\n",
+              re.DOTALL,
+          )
+
+          def resolve_file(path_str: str, resolver):
+              p = Path(path_str)
+              if not p.exists():
+                  return
+              raw = p.read_text(encoding="utf-8")
+              nl = "\r\n" if "\r\n" in raw else "\n"
+              norm = raw.replace("\r\n", "\n")
+              if "<<<<<<< " not in norm:
+                  return
+
+              def _sub(m):
+                  ours, theirs = m.group(1), m.group(2)
+                  res = resolver(ours, theirs)
+                  if res is None:
+                      raise RuntimeError(
+                          f"Nieznany konflikt w {path_str}:\n--- OURS ---\n{ours}--- THEIRS ---\n{theirs}"
+                      )
+                  return res
+
+              new_norm = CONFLICT_RE.sub(_sub, norm)
+              if any(tok in new_norm for tok in ("<<<<<<< ", ">>>>>>> ")):
+                  raise RuntimeError(f"Pozostaly nierozwiazane markery w {path_str}")
+
+              p.write_text(new_norm.replace("\n", nl), encoding="utf-8")
+              subprocess.run(["git", "add", path_str], check=True)
+              print(f"Automatycznie rozwiazano konflikty w: {path_str}")
+
+          def resolve_menu(ours: str, theirs: str):
+              if '"pad_first_person" => return HDR_FX_PAGE,' in ours and '"camera_notice"' in theirs:
+                  return ours.replace(
+                      '"pad_first_person" => return HDR_FX_PAGE,',
+                      '"pad_first_person" | "camera_notice" => return HDR_FX_PAGE,',
+                      1,
+                  )
+              if '("pad_first_person", "first_person")' in ours and '("camera_notice", "pad_first_person")' in theirs:
+                  return ours.replace(
+                      '("pad_first_person", "first_person"),',
+                      '("pad_first_person", "first_person"), ("camera_notice", "pad_first_person"),',
+                      1,
+                  )
+              return None
+
+          def resolve_settings(ours: str, theirs: str):
+              if "Ours::ScreenshotFolder" in ours and "Ours::CameraNotice" in theirs:
+                  return ours.replace(
+                      "Ours::ScreenshotFolder",
+                      "Ours::CameraNotice | Ours::ScreenshotFolder",
+                      1,
+                  )
+              if "fn dlss_state(" in ours and "fn camera_notice(" in theirs:
+                  out_ours = ours if ours.rstrip().endswith("}") else ours + "}\n"
+                  return out_ours + "\n" + theirs
+              if "fn keep_later(" in ours and "camera_notice(on);" in theirs:
+                  target = 'crate::panels::brief(if on { "First person" } else { "Third person" });'
+                  if target not in ours:
+                      return None
+                  return ours.replace(target, "camera_notice(on);", 1)
+              return None
+
+          resolve_file("native/crates/tequila-pc/src/panels/tequila/menu.rs", resolve_menu)
+          resolve_file("native/crates/tequila-pc/src/settings/mod.rs", resolve_settings)
+          PY
+                fi
+
+                STILL_UNMERGED=$(git diff --name-only --diff-filter=U)
+                if [ -n "$STILL_UNMERGED" ]; then
+                  echo "::error::Nie udalo sie nalozyc PR #${PR_NUM} (konflikt 3-way lub blad git apply):"
+                  git diff --name-only --diff-filter=U | while IFS= read -r f; do
+                    echo "=== Konflikt w pliku: $f ==="
+                    grep -n -C 8 -E '^(<<<<<<<|=======|>>>>>>>)' "$f" || true
+                  done
+                  exit 1
+                fi
+
+                echo "=== Scalone pliki po rozwiazaniu konfliktow PR #${PR_NUM} ==="
+                git diff --cached -- native/crates/tequila-pc/src/panels/tequila/menu.rs native/crates/tequila-pc/src/settings/mod.rs || true
               fi
             fi
 
