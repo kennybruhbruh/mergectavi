@@ -18,6 +18,14 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      - name: Clean deps directories
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($d in @("hdr-larp-src", "deps", "dist")) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+          }
+
       - name: Checkout sov87/hdr-larp
         uses: actions/checkout@v4
         with:
@@ -25,11 +33,12 @@ jobs:
           ref: ${{ inputs.ref }}
           path: hdr-larp-src
 
-      - name: Checkout ReShade headers (latest / API v20)
+      - name: Checkout ReShade headers (API v20)
         uses: actions/checkout@v4
         with:
           repository: crosire/reshade
           path: deps/reshade
+          fetch-depth: 1
 
       - name: Checkout ImGui headers (docking)
         uses: actions/checkout@v4
@@ -37,7 +46,33 @@ jobs:
           repository: ocornut/imgui
           ref: docking
           path: deps/imgui
-          fetch-depth: 50
+          fetch-depth: 200
+
+      - name: Match ImGui version to ReShade header
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQ_VER=$(grep -oE 'IMGUI_VERSION_NUM\s*!=\s*[0-9]+' deps/reshade/include/reshade_overlay.hpp | grep -oE '[0-9]+' | head -n1)
+          test -n "$REQ_VER"
+          echo "ReShade wymaga IMGUI_VERSION_NUM=${REQ_VER}"
+
+          CUR_VER=$(grep -oE '#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+[0-9]+' deps/imgui/imgui.h | grep -oE '[0-9]+' | head -n1 || true)
+          echo "Aktualny imgui.h ma IMGUI_VERSION_NUM=${CUR_VER}"
+
+          if [ "$CUR_VER" != "$REQ_VER" ]; then
+            COMMIT=$(git -C deps/imgui log -n 200 -S "IMGUI_VERSION_NUM ${REQ_VER}" --format="%H" -- imgui.h | head -n1 || true)
+            if [ -n "$COMMIT" ]; then
+              echo "Przelaczam imgui.h na commit ${COMMIT}"
+              git -C deps/imgui checkout "$COMMIT" -- .
+            else
+              echo "Brak commita w plytkiej historii; pobieram imgui.h z docking przez GitHub API/raw..."
+              curl -fsSL "https://raw.githubusercontent.com/ocornut/imgui/docking/imgui.h" -o deps/imgui/imgui.h
+              curl -fsSL "https://raw.githubusercontent.com/ocornut/imgui/docking/imconfig.h" -o deps/imgui/imconfig.h || true
+              NEW_VER=$(grep -oE '#define[[:space:]]+IMGUI_VERSION_NUM[[:space:]]+[0-9]+' deps/imgui/imgui.h | grep -oE '[0-9]+' | head -n1 || true)
+              echo "Po pobraniu imgui.h ma IMGUI_VERSION_NUM=${NEW_VER}"
+              test "$NEW_VER" = "$REQ_VER"
+            fi
+          fi
 
       - name: Apply PS_Composite diagnostic patch
         if: ${{ inputs.apply_diag_patch }}
