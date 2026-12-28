@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ocornut/imgui
-          ref: v1.91.9b
+          ref: v1.92.2
           path: deps/imgui
 
       - name: Apply PS_Composite diagnostic patch
