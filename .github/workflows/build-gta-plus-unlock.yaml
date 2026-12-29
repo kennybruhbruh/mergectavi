@@ -1,0 +1,438 @@
+name: Build GTA+ Unlock Mod (.asi / .dll)
+
+on:
+  workflow_dispatch:
+    inputs:
+      output_format:
+        description: "Format wyjsciowy (both = .asi i .dll, asi = tylko .asi, dll = tylko .dll)"
+        type: choice
+        default: "both"
+        options:
+          - both
+          - asi
+          - dll
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Write gta_plus_unlock.cpp
+        shell: bash
+        run: |
+          cat <<'EOF' > gta_plus_unlock.cpp
+          #define WIN32_LEAN_AND_MEAN
+          #define _CRT_SECURE_NO_WARNINGS
+          #include <windows.h>
+
+          #include <atomic>
+          #include <cstdarg>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+
+          namespace {
+
+          constexpr uintptr_t RVA_PRODUCT_STATUS = 0x19cf670;
+          constexpr uintptr_t RVA_MEMBERSHIP     = 0x19cf6b0;
+          constexpr uintptr_t RVA_DELTA          = RVA_MEMBERSHIP - RVA_PRODUCT_STATUS; // 0x40
+
+          constexpr uint32_t MEMBERSHIP_KIND = 0;
+          constexpr uint32_t PRODUCT_KEY     = 0x24fbbfb7u; // 620478391
+          constexpr size_t   PRODUCT_KEY_AT  = 0x10;
+
+          // push rsi; sub rsp, 20h
+          constexpr uint8_t ENTRY_PRODUCT_STATUS[5] = { 0x56, 0x48, 0x83, 0xEC, 0x20 };
+          // push rsi; push rdi; push rbx; sub rsp, 20h
+          constexpr uint8_t ENTRY_MEMBERSHIP[7]     = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20 };
+
+          using MembershipFn    = uint8_t(__stdcall*)(uint32_t user, uint32_t kind);
+          using ProductStatusFn = uint8_t(__stdcall*)(uintptr_t context, const uint8_t* product);
+
+          HMODULE g_self = nullptr;
+          std::atomic<uintptr_t> g_orig_membership{ 0 };
+          std::atomic<uintptr_t> g_orig_product_status{ 0 };
+          std::atomic<bool> g_done{ false };
+
+          void log_line(const char* fmt, ...) {
+              char msg[512]{};
+              va_list ap;
+              va_start(ap, fmt);
+              std::vsnprintf(msg, sizeof(msg), fmt, ap);
+              va_end(ap);
+
+              char dbg[560]{};
+              std::snprintf(dbg, sizeof(dbg), "[gta_plus_unlock] %s\n", msg);
+              OutputDebugStringA(dbg);
+
+              char path[MAX_PATH]{};
+              if (g_self && GetModuleFileNameA(g_self, path, MAX_PATH) > 0) {
+                  char* dot = std::strrchr(path, '.');
+                  char* slash = std::strrchr(path, '\\');
+                  if (dot && (!slash || dot > slash)) {
+                      std::snprintf(dot, sizeof(path) - static_cast<size_t>(dot - path), ".log");
+                  } else {
+                      size_t len = std::strlen(path);
+                      std::snprintf(path + len, sizeof(path) - len, ".log");
+                  }
+                  FILE* f = nullptr;
+                  if (fopen_s(&f, path, "a") == 0 && f) {
+                      std::fprintf(f, "%s\n", msg);
+                      std::fclose(f);
+                  }
+              }
+          }
+
+          uint8_t __stdcall hook_membership(uint32_t user, uint32_t kind) {
+              if (kind == MEMBERSHIP_KIND) {
+                  return 1;
+              }
+              auto orig = reinterpret_cast<MembershipFn>(g_orig_membership.load(std::memory_order_acquire));
+              return orig(user, kind);
+          }
+
+          uint8_t __stdcall hook_product_status(uintptr_t context, const uint8_t* product) {
+              if (product != nullptr) {
+                  uint32_t key = 0;
+                  std::memcpy(&key, product + PRODUCT_KEY_AT, sizeof(key));
+                  if (key == PRODUCT_KEY) {
+                      return 1;
+                  }
+              }
+              auto orig = reinterpret_cast<ProductStatusFn>(g_orig_product_status.load(std::memory_order_acquire));
+              return orig(context, product);
+          }
+
+          bool is_readable(uintptr_t addr, size_t len) {
+              MEMORY_BASIC_INFORMATION mbi{};
+              if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
+                  return false;
+              }
+              if (mbi.State != MEM_COMMIT) {
+                  return false;
+              }
+              if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+                  return false;
+              }
+              uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+              uintptr_t end = (start <= UINTPTR_MAX - mbi.RegionSize) ? (start + mbi.RegionSize) : UINTPTR_MAX;
+              return addr >= start && len <= (end - addr);
+          }
+
+          bool is_exec_protect(DWORD protect) {
+              if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+                  return false;
+              }
+              constexpr DWORD EXEC_MASK =
+                  PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+              return (protect & EXEC_MASK) != 0;
+          }
+
+          bool matches_at_base(uintptr_t base) {
+              if (base == 0 || base == reinterpret_cast<uintptr_t>(g_self)) {
+                  return false;
+              }
+              if (!is_readable(base + RVA_PRODUCT_STATUS, sizeof(ENTRY_PRODUCT_STATUS))) {
+                  return false;
+              }
+              if (!is_readable(base + RVA_MEMBERSHIP, sizeof(ENTRY_MEMBERSHIP))) {
+                  return false;
+              }
+              const auto* prod = reinterpret_cast<const uint8_t*>(base + RVA_PRODUCT_STATUS);
+              const auto* memb = reinterpret_cast<const uint8_t*>(base + RVA_MEMBERSHIP);
+              return std::memcmp(prod, ENTRY_PRODUCT_STATUS, sizeof(ENTRY_PRODUCT_STATUS)) == 0 &&
+                     std::memcmp(memb, ENTRY_MEMBERSHIP, sizeof(ENTRY_MEMBERSHIP)) == 0;
+          }
+
+          uintptr_t find_title_base() {
+              uintptr_t main_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+              if (matches_at_base(main_base)) {
+                  return main_base;
+              }
+
+              constexpr uintptr_t TARGET_LOW16 = RVA_PRODUCT_STATUS & 0xFFFF;
+              uintptr_t fallback_base = 0;
+              uintptr_t cursor = 0;
+              MEMORY_BASIC_INFORMATION mbi{};
+
+              while (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) {
+                  if (mbi.RegionSize == 0) {
+                      break;
+                  }
+                  uintptr_t reg_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                  uintptr_t reg_end = (reg_start <= UINTPTR_MAX - mbi.RegionSize)
+                                          ? (reg_start + mbi.RegionSize)
+                                          : UINTPTR_MAX;
+
+                  if (mbi.State == MEM_COMMIT && is_exec_protect(mbi.Protect)) {
+                      uintptr_t p = (reg_start & ~static_cast<uintptr_t>(0xFFFF)) | TARGET_LOW16;
+                      if (p < reg_start) {
+                          if (p > UINTPTR_MAX - 0x10000) {
+                              break;
+                          }
+                          p += 0x10000;
+                      }
+
+                      while (p < reg_end && (reg_end - p) >= (RVA_DELTA + sizeof(ENTRY_MEMBERSHIP))) {
+                          if (p >= RVA_PRODUCT_STATUS) {
+                              const auto* prod = reinterpret_cast<const uint8_t*>(p);
+                              const auto* memb = reinterpret_cast<const uint8_t*>(p + RVA_DELTA);
+                              if (std::memcmp(prod, ENTRY_PRODUCT_STATUS, sizeof(ENTRY_PRODUCT_STATUS)) == 0 &&
+                                  std::memcmp(memb, ENTRY_MEMBERSHIP, sizeof(ENTRY_MEMBERSHIP)) == 0) {
+                                  uintptr_t base = p - RVA_PRODUCT_STATUS;
+                                  if (base != reinterpret_cast<uintptr_t>(g_self)) {
+                                      if (is_readable(base, 2) &&
+                                          *reinterpret_cast<const uint16_t*>(base) == 0x5A4D) {
+                                          return base;
+                                      }
+                                      if (fallback_base == 0) {
+                                          fallback_base = base;
+                                      }
+                                  }
+                              }
+                          }
+                          if (p > UINTPTR_MAX - 0x10000) {
+                              break;
+                          }
+                          p += 0x10000;
+                      }
+                  }
+
+                  if (reg_end <= cursor || reg_end == UINTPTR_MAX) {
+                      break;
+                  }
+                  cursor = reg_end;
+              }
+
+              return fallback_base;
+          }
+
+          uint8_t* alloc_near(uintptr_t target) {
+              SYSTEM_INFO si{};
+              GetSystemInfo(&si);
+              const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+              constexpr uintptr_t MAX_DIST = 0x70000000ULL;
+
+              const uintptr_t min_addr = (target > MAX_DIST) ? (target - MAX_DIST) : gran;
+              const uintptr_t max_addr =
+                  (target < UINTPTR_MAX - MAX_DIST) ? (target + MAX_DIST) : (UINTPTR_MAX - gran);
+
+              uintptr_t cursor = min_addr;
+              MEMORY_BASIC_INFORMATION mbi{};
+              while (cursor < max_addr && VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) {
+                  if (mbi.RegionSize == 0) {
+                      break;
+                  }
+                  uintptr_t reg_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                  uintptr_t reg_end = (reg_start <= UINTPTR_MAX - mbi.RegionSize)
+                                          ? (reg_start + mbi.RegionSize)
+                                          : UINTPTR_MAX;
+
+                  if (mbi.State == MEM_FREE) {
+                      uintptr_t cand = (reg_start + gran - 1) & ~(gran - 1);
+                      if (cand < min_addr) {
+                          cand = (min_addr + gran - 1) & ~(gran - 1);
+                      }
+                      if (cand >= reg_start && cand < max_addr && cand <= reg_end && (reg_end - cand) >= 0x1000) {
+                          void* mem = VirtualAlloc(
+                              reinterpret_cast<LPVOID>(cand),
+                              0x1000,
+                              MEM_COMMIT | MEM_RESERVE,
+                              PAGE_EXECUTE_READWRITE);
+                          if (mem != nullptr) {
+                              return static_cast<uint8_t*>(mem);
+                          }
+                      }
+                  }
+
+                  if (reg_end <= cursor || reg_end == UINTPTR_MAX) {
+                      break;
+                  }
+                  cursor = reg_end;
+              }
+
+              return nullptr;
+          }
+
+          void write_abs_jmp(uint8_t* at, uintptr_t dst) {
+              at[0] = 0xFF;
+              at[1] = 0x25;
+              at[2] = 0x00;
+              at[3] = 0x00;
+              at[4] = 0x00;
+              at[5] = 0x00;
+              std::memcpy(at + 6, &dst, sizeof(dst));
+          }
+
+          bool install_detour(
+              uintptr_t target,
+              const uint8_t* expected,
+              size_t entry_len,
+              uintptr_t hook_fn,
+              uint8_t* slot,
+              std::atomic<uintptr_t>& orig_out,
+              const char* name) {
+              const auto* code = reinterpret_cast<const uint8_t*>(target);
+              if (code[0] == 0xE9) {
+                  log_line("%s @ 0x%llX juz ma detour (0xE9) - pomijam.", name, static_cast<unsigned long long>(target));
+                  return false;
+              }
+              if (std::memcmp(code, expected, entry_len) != 0) {
+                  log_line("%s @ 0x%llX ma inny prolog niz oczekiwany - pomijam.", name, static_cast<unsigned long long>(target));
+                  return false;
+              }
+
+              uint8_t* relay = slot;
+              uint8_t* tramp = slot + 16;
+
+              write_abs_jmp(relay, hook_fn);
+              std::memcpy(tramp, expected, entry_len);
+              write_abs_jmp(tramp + entry_len, target + entry_len);
+
+              orig_out.store(reinterpret_cast<uintptr_t>(tramp), std::memory_order_release);
+
+              const int64_t rel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(target + 5);
+              if (rel < INT32_MIN || rel > INT32_MAX) {
+                  log_line("%s: relay poza zasiegiem +/-2 GB (rel=%lld).", name, static_cast<long long>(rel));
+                  return false;
+              }
+
+              DWORD old_prot = 0;
+              if (!VirtualProtect(reinterpret_cast<LPVOID>(target), entry_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                  log_line("%s: VirtualProtect nie powiodl sie (err=%lu).", name, GetLastError());
+                  return false;
+              }
+
+              auto* dst = reinterpret_cast<uint8_t*>(target);
+              dst[0] = 0xE9;
+              const int32_t rel32 = static_cast<int32_t>(rel);
+              std::memcpy(dst + 1, &rel32, sizeof(rel32));
+              for (size_t i = 5; i < entry_len; ++i) {
+                  dst[i] = 0x90;
+              }
+
+              DWORD dummy = 0;
+              VirtualProtect(reinterpret_cast<LPVOID>(target), entry_len, old_prot, &dummy);
+              FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(target), entry_len);
+              return true;
+          }
+
+          bool try_install() {
+              if (g_done.load(std::memory_order_acquire)) {
+                  return true;
+              }
+
+              uintptr_t base = find_title_base();
+              if (base == 0) {
+                  return false;
+              }
+
+              uint8_t* stub = alloc_near(base + RVA_PRODUCT_STATUS);
+              if (stub == nullptr) {
+                  log_line("Nie udalo sie zaalokowac trampoliny w zasiegu +/-2 GB od bazy 0x%llX.",
+                           static_cast<unsigned long long>(base));
+                  return false;
+              }
+
+              const bool ok_memb = install_detour(
+                  base + RVA_MEMBERSHIP,
+                  ENTRY_MEMBERSHIP,
+                  sizeof(ENTRY_MEMBERSHIP),
+                  reinterpret_cast<uintptr_t>(&hook_membership),
+                  stub + 0x00,
+                  g_orig_membership,
+                  "membership");
+
+              const bool ok_prod = install_detour(
+                  base + RVA_PRODUCT_STATUS,
+                  ENTRY_PRODUCT_STATUS,
+                  sizeof(ENTRY_PRODUCT_STATUS),
+                  reinterpret_cast<uintptr_t>(&hook_product_status),
+                  stub + 0x40,
+                  g_orig_product_status,
+                  "product_status");
+
+              DWORD dummy = 0;
+              VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &dummy);
+              FlushInstructionCache(GetCurrentProcess(), stub, 0x1000);
+
+              if (ok_memb && ok_prod) {
+                  g_done.store(true, std::memory_order_release);
+                  log_line("GTA+ unlock aktywny (base=0x%llX, membership=0x%llX, product_status=0x%llX).",
+                           static_cast<unsigned long long>(base),
+                           static_cast<unsigned long long>(base + RVA_MEMBERSHIP),
+                           static_cast<unsigned long long>(base + RVA_PRODUCT_STATUS));
+                  return true;
+              }
+
+              return false;
+          }
+
+          DWORD WINAPI watcher_thread(LPVOID) {
+              for (int i = 0; i < 1200; ++i) {
+                  if (try_install()) {
+                      return 0;
+                  }
+                  Sleep(25);
+              }
+              log_line("Timeout: nie znaleziono pasujacych prologow GTA+ (0x19CF670 / 0x19CF6B0) w pamieci procesu.");
+              return 0;
+          }
+
+          } // namespace
+
+          BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+              if (reason == DLL_PROCESS_ATTACH) {
+                  g_self = hModule;
+                  DisableThreadLibraryCalls(hModule);
+                  if (!try_install()) {
+                      HANDLE th = CreateThread(nullptr, 0, watcher_thread, nullptr, 0, nullptr);
+                      if (th) {
+                          CloseHandle(th);
+                      }
+                  }
+              }
+              return TRUE;
+          }
+          EOF
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile with MSVC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cl.exe /nologo /std:c++17 /LD /O2 /EHsc /MT /W4 gta_plus_unlock.cpp /Fe:gta_plus_unlock.asi /link /OPT:REF /OPT:ICF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $fmt = "${{ inputs.output_format }}"
+          if ($fmt -eq "both" -or $fmt -eq "asi") {
+            Copy-Item "gta_plus_unlock.asi" -Destination (Join-Path $dist "gta_plus_unlock.asi") -Force
+          }
+          if ($fmt -eq "both" -or $fmt -eq "dll") {
+            Copy-Item "gta_plus_unlock.asi" -Destination (Join-Path $dist "gta_plus_unlock.dll") -Force
+          }
+
+          $hashes = Get-ChildItem -Path $dist -File |
+            Sort-Object Name |
+            ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+              "$h  $($_.Name)"
+            }
+          Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Value $hashes -Encoding ascii
+
+          Get-ChildItem -Path $dist -File | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta-plus-unlock-x64-${{ inputs.output_format }}
+          path: dist/
+          retention-days: 14
