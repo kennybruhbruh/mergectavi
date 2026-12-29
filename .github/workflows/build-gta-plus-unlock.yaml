@@ -292,7 +292,7 @@ jobs:
 
               orig_out.store(reinterpret_cast<uintptr_t>(tramp), std::memory_order_release);
 
-              const int64_t rel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(target + 5);
+              const int64_t rel = reinterpret_cast<intptr_t>(relay) - static_cast<intptr_t>(target + 5);
               if (rel < INT32_MIN || rel > INT32_MAX) {
                   log_line("%s: relay poza zasiegiem +/-2 GB (rel=%lld).", name, static_cast<long long>(rel));
                   return false;
