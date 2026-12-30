@@ -5,33 +5,28 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
       - name: Clone MinHook
-        shell: pwsh
         run: git clone --depth 1 https://github.com/TsudaKageyu/minhook.git minhook
 
-      - name: Setup MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
       - name: Compile xefg_redirect.dll
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          cl /nologo /O2 /MT /LD /EHsc /Iminhook\include `
-            xefg_redirect.cpp `
-            minhook\src\buffer.c `
-            minhook\src\hook.c `
-            minhook\src\trampoline.c `
-            minhook\src\hde\hde64.c `
-            /Fe:xefg_redirect.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item xefg_redirect.dll | Select-Object Name, Length
+          set -euo pipefail
+          x86_64-w64-mingw32-gcc -O2 -Iminhook/include -c minhook/src/buffer.c -o buffer.o
+          x86_64-w64-mingw32-gcc -O2 -Iminhook/include -c minhook/src/hook.c -o hook.o
+          x86_64-w64-mingw32-gcc -O2 -Iminhook/include -c minhook/src/trampoline.c -o trampoline.o
+          x86_64-w64-mingw32-gcc -O2 -Iminhook/include -c minhook/src/hde/hde64.c -o hde64.o
+          x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static -static-libgcc -static-libstdc++ \
+            -Iminhook/include xefg_redirect.cpp buffer.o hook.o trampoline.o hde64.o \
+            -o xefg_redirect.dll
+          ls -lh xefg_redirect.dll
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
