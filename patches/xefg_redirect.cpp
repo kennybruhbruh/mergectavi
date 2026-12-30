@@ -2,7 +2,8 @@
 #include <wintrust.h>
 #include <cstdarg>
 #include <cstddef>
-#include <cstdio>
+#include <cwchar>
+#include <iterator>
 #include <string>
 
 #include "MinHook.h"
@@ -69,18 +70,28 @@ void Logf(const wchar_t* fmt, ...) {
     wchar_t msg[2048]{};
     va_list ap;
     va_start(ap, fmt);
-    _vsnwprintf_s(msg, std::size(msg), _TRUNCATE, fmt, ap);
+    vswprintf(msg, std::size(msg), fmt, ap);
     va_end(ap);
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
+    wchar_t line[2200]{};
+    swprintf(line, std::size(line), L"%02u:%02u:%02u.%03u  %ls\r\n",
+             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 1) return;
+    std::string utf8(static_cast<size_t>(utf8Len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), utf8Len - 1, nullptr, nullptr);
+
     EnterCriticalSection(&g_logLock);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, g_logPath.c_str(), L"a, ccs=UTF-8") == 0 && f) {
-        fwprintf(f, L"%02u:%02u:%02u.%03u  %ls\n",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
-        fclose(f);
+    HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        CloseHandle(h);
     }
     LeaveCriticalSection(&g_logLock);
 }
@@ -154,7 +165,6 @@ DWORD WINAPI InitThread(LPVOID) {
     g_logPath = modsDir + L"\\xefg_redirect.log";
     DeleteFileW(g_logPath.c_str());
 
-    // Domyslnie: ..\xefg_valarck\dlssg_to_xefg_intel_is_better.dll (opcjonalnie nadpisane przez xefg_redirect.ini)
     std::wstring defaultTarget = FullPath(modsDir + L"\\..\\xefg_valarck\\dlssg_to_xefg_intel_is_better.dll");
     std::wstring iniPath = modsDir + L"\\xefg_redirect.ini";
 
@@ -211,7 +221,7 @@ DWORD WINAPI InitThread(LPVOID) {
 
 }  // namespace
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
+extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         g_selfModule = hModule;
